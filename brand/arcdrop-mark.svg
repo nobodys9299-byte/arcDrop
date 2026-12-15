@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="arcGrad" x1="16" y1="64" x2="112" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="52%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="dropGrad" x1="44" y1="68" x2="84" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#9333EA"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#6366F1" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#090B12" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#090B12"/>
+  <circle cx="64" cy="64" r="56" fill="url(#glow)"/>
+  <path d="M27 65 A37 37 0 0 1 101 65" stroke="url(#arcGrad)" stroke-width="11" stroke-linecap="round"/>
+  <circle cx="27" cy="65" r="9.5" fill="#22D3EE"/>
+  <circle cx="101" cy="65" r="9.5" fill="#8B5CF6"/>
+  <path d="M64 62 C76 62 84 71 84 82 C84 93 72 104 64 110 C56 104 44 93 44 82 C44 71 52 62 64 62 Z" fill="url(#dropGrad)"/>
+</svg>

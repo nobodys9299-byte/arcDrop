@@ -1,0 +1,1065 @@
+'use strict';
+
+const crypto = require('crypto');
+const dgram = require('dgram');
+const EventEmitter = require('events');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+
+const {
+  sanitizeFilename,
+  resolveUniquePath,
+  safeEqual,
+  generatePin,
+  generateToken,
+  fingerprintOf,
+  getLocalAddresses,
+  guessMime,
+  buildPairUri
+} = require('./utils');
+
+const PROTO = 'arcdrop/1';
+const MULTICAST_GROUP = '239.255.42.99';
+const DISCOVERY_PORT = 45821;
+const DEFAULT_HTTP_PORT = 45820;
+const ANNOUNCE_INTERVAL_MS = 3000;
+const PEER_TIMEOUT_MS = 12000;
+const MAX_FILE_SIZE = 20 * 1024 * 1024 * 1024; // 20 GB
+const MAX_JSON_BODY = 2 * 1024 * 1024; // 2 MB
+
+function getDefaultDownloadDir() {
+  const downloads = path.join(os.homedir(), 'Downloads', 'ArcDrop');
+  return downloads;
+}
+
+class ArcDropEngine extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    this.dataDir = options.dataDir || path.join(os.homedir(), '.arcdrop');
+    this.stateFile = path.join(this.dataDir, 'state.json');
+    this.preferredPort = options.httpPort ?? DEFAULT_HTTP_PORT;
+    this.discoveryPort = options.discoveryPort ?? DISCOVERY_PORT;
+    this.disableDiscovery = Boolean(options.disableDiscovery);
+    this.deviceType = options.deviceType || 'desktop';
+    this.platformName = options.platformName || (process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux');
+
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.state = this._loadState(options);
+    fs.mkdirSync(this.state.downloadDir, { recursive: true });
+
+    this.httpPort = this.preferredPort;
+    this.httpServer = null;
+    this.udpSocket = null;
+    this.announceTimer = null;
+    this.pruneTimer = null;
+
+    this.peers = new Map(); // id -> peer object
+    this.sessions = new Map(); // sessionId -> incoming session
+    this.transfers = new Map(); // transferId -> active/recent transfer item
+    this.sharedFiles = new Map(); // fileId -> { fullPath, name, size, mime, fromName, receivedAt, sha256 }
+    this.started = false;
+  }
+
+  _loadState(options) {
+    let loaded = {};
+    if (fs.existsSync(this.stateFile)) {
+      try {
+        loaded = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+      } catch {
+        loaded = {};
+      }
+    }
+    const id = loaded.id || crypto.randomUUID();
+    const defaultName = options.deviceName || os.hostname() || 'ArcDrop PC';
+    return {
+      id,
+      name: loaded.name || defaultName,
+      pin: loaded.pin || generatePin(),
+      accepting: loaded.accepting !== undefined ? Boolean(loaded.accepting) : true,
+      autoAccept: loaded.autoAccept !== undefined ? Boolean(loaded.autoAccept) : false,
+      downloadDir: options.downloadDir || loaded.downloadDir || getDefaultDownloadDir(),
+      trustedDevices: loaded.trustedDevices || {}, // id -> { id, name, type, token, fingerprint, pairedAt }
+      history: Array.isArray(loaded.history) ? loaded.history.slice(0, 120) : [],
+      inbox: Array.isArray(loaded.inbox) ? loaded.inbox.slice(0, 200) : [],
+      clipboard: Array.isArray(loaded.clipboard) ? loaded.clipboard.slice(0, 50) : []
+    };
+  }
+
+  _saveState() {
+    try {
+      const tmp = `${this.stateFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({
+        ...this.state,
+        history: this.state.history.slice(0, 120),
+        inbox: this.state.inbox.slice(0, 200),
+        clipboard: this.state.clipboard.slice(0, 50)
+      }, null, 2), 'utf8');
+      fs.renameSync(tmp, this.stateFile);
+    } catch (err) {
+      this.emit('error-log', err.message);
+    }
+  }
+
+  getSelfInfo(includeSecret = false) {
+    const addrs = getLocalAddresses();
+    const primaryHost = addrs[0]?.address || '127.0.0.1';
+    const fp = fingerprintOf(this.state.id);
+    const info = {
+      proto: PROTO,
+      id: this.state.id,
+      name: this.state.name,
+      type: this.deviceType,
+      platform: this.platformName,
+      version: '1.0.0',
+      port: this.httpPort,
+      host: primaryHost,
+      hosts: addrs.map(a => a.address),
+      fingerprint: fp,
+      accepting: this.state.accepting,
+      autoAccept: this.state.autoAccept
+    };
+    if (includeSecret) {
+      info.pin = this.state.pin;
+      info.downloadDir = this.state.downloadDir;
+      info.pairUri = buildPairUri({
+        host: primaryHost,
+        port: this.httpPort,
+        id: this.state.id,
+        pin: this.state.pin,
+        name: this.state.name,
+        type: this.deviceType,
+        fingerprint: fp
+      });
+    }
+    return info;
+  }
+
+  getSnapshot() {
+    return {
+      self: this.getSelfInfo(true),
+      peers: Array.from(this.peers.values()).sort((a, b) => a.name.localeCompare(b.name)),
+      trustedDevices: Object.values(this.state.trustedDevices).map(({ token, ...rest }) => rest),
+      pendingRequests: Array.from(this.sessions.values())
+        .filter(s => s.status === 'pending')
+        .map(s => ({
+          sessionId: s.sessionId,
+          from: s.from,
+          files: s.files,
+          totalBytes: s.totalBytes,
+          createdAt: s.createdAt
+        })),
+      transfers: Array.from(this.transfers.values()).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 30),
+      history: this.state.history,
+      inbox: this.state.inbox,
+      clipboard: this.state.clipboard
+    };
+  }
+
+  _emitState() {
+    this.emit('state', this.getSnapshot());
+  }
+
+  updateSettings(patch = {}) {
+    if (typeof patch.name === 'string' && patch.name.trim()) {
+      this.state.name = patch.name.trim().slice(0, 48);
+    }
+    if (typeof patch.accepting === 'boolean') {
+      this.state.accepting = patch.accepting;
+    }
+    if (typeof patch.autoAccept === 'boolean') {
+      this.state.autoAccept = patch.autoAccept;
+    }
+    if (typeof patch.downloadDir === 'string' && patch.downloadDir.trim()) {
+      const target = path.resolve(patch.downloadDir.trim());
+      fs.mkdirSync(target, { recursive: true });
+      this.state.downloadDir = target;
+    }
+    if (patch.rotatePin) {
+      this.state.pin = generatePin();
+    }
+    this._saveState();
+    this._broadcastPacket('announce');
+    this._emitState();
+    return this.getSelfInfo(true);
+  }
+
+  removeTrustedDevice(deviceId) {
+    if (this.state.trustedDevices[deviceId]) {
+      delete this.state.trustedDevices[deviceId];
+      this._saveState();
+      this._emitState();
+    }
+  }
+
+  clearHistory() {
+    this.state.history = [];
+    this._saveState();
+    this._emitState();
+  }
+
+  clearClipboard() {
+    this.state.clipboard = [];
+    this._saveState();
+    this._emitState();
+  }
+
+  async start() {
+    if (this.started) return;
+    await this._startHttpServer();
+    if (!this.disableDiscovery) {
+      this._startDiscovery();
+    }
+    this.pruneTimer = setInterval(() => this._prunePeers(), 2500);
+    this.started = true;
+    this._emitState();
+  }
+
+  async stop() {
+    if (!this.started) return;
+    this.started = false;
+    if (this.announceTimer) {
+      clearInterval(this.announceTimer);
+      this.announceTimer = null;
+    }
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = null;
+    }
+    if (this.udpSocket) {
+      try {
+        this._broadcastPacket('bye');
+      } catch { /* ignore */ }
+      await new Promise(resolve => {
+        this.udpSocket.close(() => resolve());
+      });
+      this.udpSocket = null;
+    }
+    if (this.httpServer) {
+      await new Promise(resolve => this.httpServer.close(() => resolve()));
+      this.httpServer = null;
+    }
+  }
+
+  _startHttpServer() {
+    return new Promise((resolve, reject) => {
+      const server = http.createServer((req, res) => {
+        this._handleHttpRequest(req, res).catch(err => {
+          if (!res.headersSent) {
+            this._sendJson(res, 500, { ok: false, error: err.message || 'Internal error' });
+          } else {
+            res.destroy();
+          }
+        });
+      });
+
+      const tryListen = (port) => {
+        server.once('error', (err) => {
+          if (err.code === 'EADDRINUSE' && port < this.preferredPort + 10) {
+            tryListen(port + 1);
+          } else {
+            reject(err);
+          }
+        });
+        server.listen(port, '0.0.0.0', () => {
+          this.httpPort = server.address().port;
+          this.httpServer = server;
+          resolve();
+        });
+      };
+
+      tryListen(this.preferredPort);
+    });
+  }
+
+  _startDiscovery() {
+    const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    socket.on('error', (err) => {
+      this.emit('error-log', `Discovery UDP warning: ${err.message}`);
+    });
+    socket.on('message', (msg, rinfo) => {
+      this._handleUdpMessage(msg, rinfo);
+    });
+    socket.bind(this.discoveryPort, () => {
+      try {
+        socket.setBroadcast(true);
+      } catch { /* ignore */ }
+      try {
+        socket.addMembership(MULTICAST_GROUP);
+      } catch { /* ignore if no multicast route */ }
+      this.udpSocket = socket;
+      this._broadcastPacket('discover');
+      this._broadcastPacket('announce');
+      this.announceTimer = setInterval(() => this._broadcastPacket('announce'), ANNOUNCE_INTERVAL_MS);
+    });
+  }
+
+  _broadcastPacket(kind) {
+    if (!this.udpSocket) return;
+    const packet = Buffer.from(JSON.stringify({
+      proto: PROTO,
+      kind,
+      id: this.state.id,
+      name: this.state.name,
+      type: this.deviceType,
+      platform: this.platformName,
+      version: '1.0.0',
+      port: this.httpPort,
+      fingerprint: fingerprintOf(this.state.id),
+      accepting: this.state.accepting,
+      ts: Date.now()
+    }));
+
+    const targets = new Set([MULTICAST_GROUP, '255.255.255.255']);
+    for (const a of getLocalAddresses()) {
+      if (a.broadcast) targets.add(a.broadcast);
+    }
+    for (const target of targets) {
+      try {
+        this.udpSocket.send(packet, 0, packet.length, this.discoveryPort, target);
+      } catch { /* ignore */ }
+    }
+  }
+
+  triggerDiscovery() {
+    this._broadcastPacket('discover');
+    this._broadcastPacket('announce');
+  }
+
+  _handleUdpMessage(msg, rinfo) {
+    let data;
+    try {
+      data = JSON.parse(msg.toString('utf8'));
+    } catch {
+      return;
+    }
+    if (!data || data.proto !== PROTO || !data.id || data.id === this.state.id) return;
+
+    if (data.kind === 'bye') {
+      if (this.peers.delete(data.id)) {
+        this._emitState();
+      }
+      return;
+    }
+
+    const peer = {
+      id: String(data.id),
+      name: String(data.name || 'Device').slice(0, 48),
+      type: ['mobile', 'tv', 'desktop'].includes(data.type) ? data.type : 'desktop',
+      platform: String(data.platform || 'unknown'),
+      host: rinfo.address,
+      port: Number(data.port) || DEFAULT_HTTP_PORT,
+      fingerprint: String(data.fingerprint || fingerprintOf(data.id)),
+      accepting: data.accepting !== false,
+      trusted: Boolean(this.state.trustedDevices[data.id]),
+      lastSeen: Date.now()
+    };
+
+    const existing = this.peers.get(peer.id);
+    const changed = !existing ||
+      existing.name !== peer.name ||
+      existing.host !== peer.host ||
+      existing.port !== peer.port ||
+      existing.accepting !== peer.accepting ||
+      existing.trusted !== peer.trusted;
+
+    this.peers.set(peer.id, peer);
+    if (data.kind === 'discover') {
+      this._broadcastPacket('announce');
+    }
+    if (changed) {
+      this._emitState();
+    }
+  }
+
+  _prunePeers() {
+    const now = Date.now();
+    let removed = false;
+    for (const [id, peer] of this.peers.entries()) {
+      if (peer.manual) continue;
+      if (now - peer.lastSeen > PEER_TIMEOUT_MS) {
+        this.peers.delete(id);
+        removed = true;
+      }
+    }
+    if (removed) this._emitState();
+  }
+
+  addOrUpdatePeer(peer) {
+    if (!peer || !peer.id || peer.id === this.state.id) return;
+    this.peers.set(peer.id, {
+      id: peer.id,
+      name: String(peer.name || 'Device').slice(0, 48),
+      type: ['mobile', 'tv', 'desktop'].includes(peer.type) ? peer.type : 'mobile',
+      platform: String(peer.platform || 'unknown'),
+      host: peer.host,
+      port: Number(peer.port) || DEFAULT_HTTP_PORT,
+      fingerprint: peer.fingerprint || fingerprintOf(peer.id),
+      accepting: peer.accepting !== false,
+      trusted: Boolean(this.state.trustedDevices[peer.id]),
+      manual: true,
+      lastSeen: Date.now()
+    });
+    this._emitState();
+  }
+
+  _sendJson(res, status, payload) {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': body.length,
+      'X-ArcDrop-Proto': PROTO,
+      'Cache-Control': 'no-store'
+    });
+    res.end(body);
+  }
+
+  _readJson(req) {
+    return new Promise((resolve, reject) => {
+      let total = 0;
+      const chunks = [];
+      req.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > MAX_JSON_BODY) {
+          reject(new Error('JSON payload too large'));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (chunks.length === 0) return resolve({});
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          reject(new Error('Invalid JSON payload'));
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+
+  _isAuthorized(fromId, pin, token) {
+    if (pin && safeEqual(pin, this.state.pin)) return true;
+    const trusted = fromId ? this.state.trustedDevices[fromId] : null;
+    if (trusted && token && safeEqual(token, trusted.token)) return true;
+    return false;
+  }
+
+  async _handleHttpRequest(req, res) {
+    const url = new URL(req.url || '/', `http://127.0.0.1:${this.httpPort}`);
+    const pathname = url.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-ArcDrop-Token'
+      });
+      return res.end();
+    }
+
+    if (method === 'GET' && pathname === '/api/v1/info') {
+      return this._sendJson(res, 200, this.getSelfInfo(false));
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/pair') {
+      const body = await this._readJson(req);
+      if (!safeEqual(body.pin, this.state.pin)) {
+        return this._sendJson(res, 403, { ok: false, error: 'Invalid pairing PIN' });
+      }
+      const dev = body.device || {};
+      if (!dev.id) {
+        return this._sendJson(res, 400, { ok: false, error: 'Missing device id' });
+      }
+      const token = generateToken();
+      this.state.trustedDevices[dev.id] = {
+        id: String(dev.id),
+        name: String(dev.name || 'Device').slice(0, 48),
+        type: ['mobile', 'tv', 'desktop'].includes(dev.type) ? dev.type : 'mobile',
+        platform: String(dev.platform || 'unknown'),
+        fingerprint: String(dev.fingerprint || fingerprintOf(dev.id)),
+        token,
+        pairedAt: Date.now()
+      };
+      this._saveState();
+      if (this.peers.has(dev.id)) {
+        this.peers.get(dev.id).trusted = true;
+      }
+      this.emit('toast', { kind: 'success', message: `Paired with ${dev.name || 'device'}` });
+      this._emitState();
+      return this._sendJson(res, 200, { ok: true, token, device: this.getSelfInfo(false) });
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/send-request') {
+      if (!this.state.accepting) {
+        return this._sendJson(res, 200, { status: 'rejected', reason: 'Receiver paused incoming files' });
+      }
+      const body = await this._readJson(req);
+      const sessionId = String(body.sessionId || crypto.randomUUID());
+      const from = body.from || {};
+      const files = Array.isArray(body.files) ? body.files.map((f, idx) => ({
+        id: String(f.id || `f${idx + 1}`),
+        name: sanitizeFilename(f.name),
+        size: Math.max(0, Number(f.size) || 0),
+        mime: String(f.mime || guessMime(f.name)),
+        sha256: String(f.sha256 || '')
+      })) : [];
+      if (files.length === 0) {
+        return this._sendJson(res, 400, { status: 'rejected', reason: 'No files provided' });
+      }
+      const oversized = files.find(f => f.size > MAX_FILE_SIZE);
+      if (oversized) {
+        return this._sendJson(res, 413, { status: 'rejected', reason: 'File exceeds 20 GB limit' });
+      }
+      const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+      const remoteHost = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+      const senderInfo = {
+        id: String(from.id || remoteHost),
+        name: String(from.name || remoteHost || 'Nearby Device').slice(0, 48),
+        type: ['mobile', 'tv', 'desktop'].includes(from.type) ? from.type : 'mobile',
+        platform: String(from.platform || 'unknown'),
+        host: remoteHost,
+        port: Number(from.port) || DEFAULT_HTTP_PORT,
+        fingerprint: String(from.fingerprint || '')
+      };
+
+      const authorized = this._isAuthorized(senderInfo.id, body.pin, body.token);
+      const autoAccept = authorized || this.state.autoAccept;
+      const uploadToken = generateToken();
+      const session = {
+        sessionId,
+        from: senderInfo,
+        files,
+        totalBytes,
+        status: autoAccept ? 'accepted' : 'pending',
+        uploadToken,
+        receivedCount: 0,
+        createdAt: Date.now()
+      };
+      this.sessions.set(sessionId, session);
+
+      if (autoAccept) {
+        this.emit('incoming-accepted', session);
+        this._emitState();
+        return this._sendJson(res, 200, { status: 'accepted', sessionId, uploadToken });
+      }
+
+      this.emit('incoming-request', {
+        sessionId,
+        from: senderInfo,
+        files,
+        totalBytes,
+        createdAt: session.createdAt
+      });
+      this._emitState();
+      return this._sendJson(res, 200, { status: 'pending', sessionId });
+    }
+
+    const sessionMatch = pathname.match(/^\/api\/v1\/session\/([^/]+)$/);
+    if (method === 'GET' && sessionMatch) {
+      const session = this.sessions.get(decodeURIComponent(sessionMatch[1]));
+      if (!session) {
+        return this._sendJson(res, 404, { status: 'rejected', reason: 'Session not found' });
+      }
+      if (session.status === 'accepted') {
+        return this._sendJson(res, 200, { status: 'accepted', uploadToken: session.uploadToken });
+      }
+      return this._sendJson(res, 200, { status: session.status, reason: session.reason });
+    }
+
+    const completeMatch = pathname.match(/^\/api\/v1\/session\/([^/]+)\/complete$/);
+    if (method === 'POST' && completeMatch) {
+      const session = this.sessions.get(decodeURIComponent(completeMatch[1]));
+      if (session) {
+        session.status = 'completed';
+        this.emit('toast', {
+          kind: 'success',
+          message: `Received ${session.receivedCount} file(s) from ${session.from.name}`
+        });
+        this._emitState();
+      }
+      return this._sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/upload') {
+      const sessionId = url.searchParams.get('sessionId') || '';
+      const fileId = url.searchParams.get('fileId') || crypto.randomUUID();
+      const rawName = url.searchParams.get('name') || 'file';
+      const declaredSize = Math.max(0, Number(url.searchParams.get('size') || req.headers['content-length'] || 0));
+      const mime = url.searchParams.get('mime') || guessMime(rawName);
+      const token = url.searchParams.get('token') || req.headers['x-arcdrop-token'] || '';
+
+      const session = this.sessions.get(sessionId);
+      if (!session || session.status !== 'accepted' || !safeEqual(token, session.uploadToken)) {
+        return this._sendJson(res, 403, { ok: false, error: 'Unauthorized upload session' });
+      }
+      if (declaredSize > MAX_FILE_SIZE) {
+        return this._sendJson(res, 413, { ok: false, error: 'File exceeds limit' });
+      }
+
+      fs.mkdirSync(this.state.downloadDir, { recursive: true });
+      const { fullPath, savedName } = resolveUniquePath(this.state.downloadDir, rawName);
+      const partPath = `${fullPath}.part`;
+      const hash = crypto.createHash('sha256');
+      const transferId = `in-${sessionId}-${fileId}`;
+      const startedAt = Date.now();
+      let receivedBytes = 0;
+      let lastProgressEmit = 0;
+
+      const transfer = {
+        id: transferId,
+        direction: 'receive',
+        peerName: session.from.name,
+        peerType: session.from.type,
+        fileName: savedName,
+        totalBytes: declaredSize,
+        transferredBytes: 0,
+        speedBps: 0,
+        progress: 0,
+        status: 'active',
+        updatedAt: startedAt
+      };
+      this.transfers.set(transferId, transfer);
+      this._emitState();
+
+      await new Promise((resolve, reject) => {
+        const out = fs.createWriteStream(partPath);
+        let failed = false;
+
+        const fail = (err) => {
+          if (failed) return;
+          failed = true;
+          out.destroy();
+          fs.unlink(partPath, () => {});
+          transfer.status = 'failed';
+          transfer.error = err.message;
+          transfer.updatedAt = Date.now();
+          this._emitState();
+          reject(err);
+        };
+
+        req.on('data', (chunk) => {
+          receivedBytes += chunk.length;
+          if (receivedBytes > MAX_FILE_SIZE) {
+            req.destroy();
+            return fail(new Error('Stream exceeded 20 GB limit'));
+          }
+          hash.update(chunk);
+          const now = Date.now();
+          if (now - lastProgressEmit >= 120) {
+            const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+            transfer.transferredBytes = receivedBytes;
+            transfer.speedBps = Math.round(receivedBytes / elapsed);
+            transfer.progress = declaredSize > 0 ? Math.min(0.99, receivedBytes / declaredSize) : 0.5;
+            transfer.updatedAt = now;
+            lastProgressEmit = now;
+            this._emitState();
+          }
+        });
+
+        req.on('aborted', () => fail(new Error('Upload aborted by sender')));
+        req.on('error', fail);
+        out.on('error', fail);
+        out.on('finish', () => {
+          if (failed) return;
+          fs.rename(partPath, fullPath, (renameErr) => {
+            if (renameErr) return fail(renameErr);
+            resolve();
+          });
+        });
+        req.pipe(out);
+      });
+
+      const sha256 = hash.digest('hex');
+      const now = Date.now();
+      const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+      transfer.transferredBytes = receivedBytes;
+      transfer.totalBytes = declaredSize || receivedBytes;
+      transfer.speedBps = Math.round(receivedBytes / elapsed);
+      transfer.progress = 1;
+      transfer.status = 'completed';
+      transfer.savedPath = fullPath;
+      transfer.updatedAt = now;
+
+      const inboxItem = {
+        id: crypto.randomUUID(),
+        name: savedName,
+        size: receivedBytes,
+        mime,
+        sha256,
+        path: fullPath,
+        fromName: session.from.name,
+        fromType: session.from.type,
+        receivedAt: now
+      };
+      this.sharedFiles.set(inboxItem.id, inboxItem);
+      this.state.inbox.unshift(inboxItem);
+      this.state.history.unshift({
+        id: inboxItem.id,
+        direction: 'receive',
+        fileName: savedName,
+        size: receivedBytes,
+        peerName: session.from.name,
+        peerType: session.from.type,
+        path: fullPath,
+        sha256,
+        status: 'completed',
+        timestamp: now
+      });
+      this.state.history = this.state.history.slice(0, 120);
+      this.state.inbox = this.state.inbox.slice(0, 200);
+      session.receivedCount += 1;
+      this._saveState();
+      this.emit('file-received', inboxItem);
+      this._emitState();
+
+      return this._sendJson(res, 200, {
+        ok: true,
+        fileId,
+        savedName,
+        size: receivedBytes,
+        sha256,
+        path: fullPath
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/clipboard') {
+      const body = await this._readJson(req);
+      const text = String(body.text || '').trim();
+      if (!text) {
+        return this._sendJson(res, 400, { ok: false, error: 'Empty text' });
+      }
+      const from = body.from || {};
+      const item = {
+        id: crypto.randomUUID(),
+        text: text.slice(0, 16000),
+        fromName: String(from.name || 'Nearby Device').slice(0, 48),
+        fromType: ['mobile', 'tv', 'desktop'].includes(from.type) ? from.type : 'mobile',
+        isUrl: /^https?:\/\/\S+$/i.test(text),
+        receivedAt: Date.now()
+      };
+      this.state.clipboard.unshift(item);
+      this.state.clipboard = this.state.clipboard.slice(0, 50);
+      this._saveState();
+      this.emit('clipboard-received', item);
+      this._emitState();
+      return this._sendJson(res, 200, { ok: true, id: item.id });
+    }
+
+    if (method === 'GET' && pathname === '/api/v1/inbox') {
+      return this._sendJson(res, 200, {
+        items: this.state.inbox.map(({ path: _p, ...rest }) => rest)
+      });
+    }
+
+    const dlMatch = pathname.match(/^\/api\/v1\/download\/([^/]+)$/);
+    if (method === 'GET' && dlMatch) {
+      const id = decodeURIComponent(dlMatch[1]);
+      const item = this.state.inbox.find(i => i.id === id);
+      if (!item || !item.path || !fs.existsSync(item.path)) {
+        return this._sendJson(res, 404, { ok: false, error: 'File not found' });
+      }
+      const stat = fs.statSync(item.path);
+      res.writeHead(200, {
+        'Content-Type': item.mime || guessMime(item.name),
+        'Content-Length': stat.size,
+        'Content-Disposition': `attachment; filename="${sanitizeFilename(item.name)}"`
+      });
+      fs.createReadStream(item.path).pipe(res);
+      return;
+    }
+
+    return this._sendJson(res, 404, { ok: false, error: 'Not found' });
+  }
+
+  respondToSession(sessionId, accept, trustSender = false) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.status !== 'pending') return false;
+    session.status = accept ? 'accepted' : 'rejected';
+    session.reason = accept ? undefined : 'Declined by receiver';
+    if (accept && trustSender && session.from?.id) {
+      this.state.trustedDevices[session.from.id] = {
+        id: session.from.id,
+        name: session.from.name,
+        type: session.from.type,
+        platform: session.from.platform,
+        fingerprint: session.from.fingerprint || fingerprintOf(session.from.id),
+        token: generateToken(),
+        pairedAt: Date.now()
+      };
+      this._saveState();
+      if (this.peers.has(session.from.id)) {
+        this.peers.get(session.from.id).trusted = true;
+      }
+    }
+    this._emitState();
+    return true;
+  }
+
+  _httpRequestJson(host, port, method, urlPath, payload, timeoutMs = 10000) {
+    return new Promise((resolve, reject) => {
+      const body = payload !== undefined ? Buffer.from(JSON.stringify(payload), 'utf8') : null;
+      const req = http.request({
+        hostname: host,
+        port,
+        path: urlPath,
+        method,
+        timeout: timeoutMs,
+        headers: body ? {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length
+        } : {}
+      }, (res) => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          try {
+            const parsed = text ? JSON.parse(text) : {};
+            resolve({ status: res.statusCode, data: parsed });
+          } catch {
+            resolve({ status: res.statusCode, data: { raw: text } });
+          }
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy(new Error('Request timed out'));
+      });
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+
+  async pairWithHost(host, port, pin) {
+    const infoRes = await this._httpRequestJson(host, port, 'GET', '/api/v1/info', undefined, 5000);
+    if (infoRes.status !== 200 || infoRes.data.proto !== PROTO) {
+      throw new Error('Device did not respond as ArcDrop');
+    }
+    const pairRes = await this._httpRequestJson(host, port, 'POST', '/api/v1/pair', {
+      pin: String(pin || '').trim(),
+      device: this.getSelfInfo(false)
+    }, 8000);
+    if (pairRes.status !== 200 || !pairRes.data.ok) {
+      throw new Error(pairRes.data?.error || 'Pairing rejected (check PIN)');
+    }
+    const dev = pairRes.data.device || infoRes.data;
+    this.state.trustedDevices[dev.id] = {
+      id: dev.id,
+      name: dev.name,
+      type: dev.type,
+      platform: dev.platform,
+      fingerprint: dev.fingerprint || fingerprintOf(dev.id),
+      token: pairRes.data.token,
+      pairedAt: Date.now()
+    };
+    this._saveState();
+    this.addOrUpdatePeer({ ...dev, host, port });
+    this.emit('toast', { kind: 'success', message: `Paired with ${dev.name}` });
+    return this.peers.get(dev.id);
+  }
+
+  async probeHost(host, port = DEFAULT_HTTP_PORT) {
+    const res = await this._httpRequestJson(host, Number(port), 'GET', '/api/v1/info', undefined, 4000);
+    if (res.status !== 200 || res.data.proto !== PROTO) {
+      throw new Error('Not an ArcDrop device');
+    }
+    const peer = { ...res.data, host, port: Number(port) };
+    this.addOrUpdatePeer(peer);
+    return this.peers.get(peer.id);
+  }
+
+  async sendClipboard(peerId, text) {
+    const peer = this.peers.get(peerId);
+    if (!peer) throw new Error('Peer is no longer reachable');
+    const trusted = this.state.trustedDevices[peerId];
+    const res = await this._httpRequestJson(peer.host, peer.port, 'POST', '/api/v1/clipboard', {
+      from: this.getSelfInfo(false),
+      text: String(text || ''),
+      token: trusted?.token || undefined
+    }, 8000);
+    if (res.status !== 200 || !res.data.ok) {
+      throw new Error(res.data?.error || 'Failed to send text');
+    }
+    this.emit('toast', { kind: 'success', message: `Sent text to ${peer.name}` });
+    return res.data;
+  }
+
+  async sendFiles(peerId, filePaths, options = {}) {
+    const peer = this.peers.get(peerId);
+    if (!peer) throw new Error('Peer is no longer reachable');
+    const uniquePaths = (filePaths || []).filter(p => p && fs.existsSync(p) && fs.statSync(p).isFile());
+    if (uniquePaths.length === 0) throw new Error('No readable files selected');
+
+    const files = uniquePaths.map((fullPath, idx) => {
+      const stat = fs.statSync(fullPath);
+      return {
+        id: `f${idx + 1}`,
+        fullPath,
+        name: sanitizeFilename(path.basename(fullPath)),
+        size: stat.size,
+        mime: guessMime(fullPath)
+      };
+    });
+
+    const sessionId = crypto.randomUUID();
+    const trusted = this.state.trustedDevices[peerId];
+    const initRes = await this._httpRequestJson(peer.host, peer.port, 'POST', '/api/v1/send-request', {
+      sessionId,
+      from: this.getSelfInfo(false),
+      pin: options.pin || undefined,
+      token: trusted?.token || undefined,
+      files: files.map(({ id, name, size, mime }) => ({ id, name, size, mime, sha256: '' }))
+    }, 10000);
+
+    let status = initRes.data?.status;
+    let uploadToken = initRes.data?.uploadToken;
+    const deadline = Date.now() + 65000;
+
+    while (status === 'pending' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 500));
+      const poll = await this._httpRequestJson(peer.host, peer.port, 'GET', `/api/v1/session/${encodeURIComponent(sessionId)}`, undefined, 5000);
+      status = poll.data?.status;
+      uploadToken = poll.data?.uploadToken || uploadToken;
+    }
+
+    if (status !== 'accepted' || !uploadToken) {
+      throw new Error(initRes.data?.reason || (status === 'pending' ? 'Request timed out' : 'Transfer declined'));
+    }
+
+    const results = [];
+    for (const file of files) {
+      const transferId = `out-${sessionId}-${file.id}`;
+      const startedAt = Date.now();
+      const transfer = {
+        id: transferId,
+        direction: 'send',
+        peerName: peer.name,
+        peerType: peer.type,
+        fileName: file.name,
+        totalBytes: file.size,
+        transferredBytes: 0,
+        speedBps: 0,
+        progress: 0,
+        status: 'active',
+        updatedAt: startedAt
+      };
+      this.transfers.set(transferId, transfer);
+      this._emitState();
+
+      const res = await this._uploadSingleFile(peer, sessionId, file, uploadToken, transfer, startedAt);
+      results.push(res);
+
+      const now = Date.now();
+      this.state.history.unshift({
+        id: crypto.randomUUID(),
+        direction: 'send',
+        fileName: file.name,
+        size: file.size,
+        peerName: peer.name,
+        peerType: peer.type,
+        path: file.fullPath,
+        sha256: res.sha256 || '',
+        status: 'completed',
+        timestamp: now
+      });
+      this.state.history = this.state.history.slice(0, 120);
+      this._saveState();
+      this._emitState();
+    }
+
+    await this._httpRequestJson(peer.host, peer.port, 'POST', `/api/v1/session/${encodeURIComponent(sessionId)}/complete`, {}, 5000).catch(() => {});
+    this.emit('toast', { kind: 'success', message: `Sent ${results.length} file(s) to ${peer.name}` });
+    return results;
+  }
+
+  _uploadSingleFile(peer, sessionId, file, uploadToken, transfer, startedAt) {
+    return new Promise((resolve, reject) => {
+      const qs = new URLSearchParams({
+        sessionId,
+        fileId: file.id,
+        name: file.name,
+        size: String(file.size),
+        mime: file.mime,
+        token: uploadToken
+      });
+      const req = http.request({
+        hostname: peer.host,
+        port: peer.port,
+        path: `/api/v1/upload?${qs.toString()}`,
+        method: 'POST',
+        headers: {
+          'Content-Type': file.mime,
+          'Content-Length': file.size,
+          'X-ArcDrop-Token': uploadToken
+        }
+      }, (res) => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (res.statusCode !== 200 || !parsed.ok) {
+              transfer.status = 'failed';
+              transfer.error = parsed.error || `HTTP ${res.statusCode}`;
+              transfer.updatedAt = Date.now();
+              this._emitState();
+              return reject(new Error(transfer.error));
+            }
+            const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
+            transfer.transferredBytes = file.size;
+            transfer.speedBps = Math.round(file.size / elapsed);
+            transfer.progress = 1;
+            transfer.status = 'completed';
+            transfer.updatedAt = Date.now();
+            this._emitState();
+            resolve(parsed);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+
+      req.on('error', (err) => {
+        transfer.status = 'failed';
+        transfer.error = err.message;
+        transfer.updatedAt = Date.now();
+        this._emitState();
+        reject(err);
+      });
+
+      let sent = 0;
+      let lastEmit = 0;
+      const stream = fs.createReadStream(file.fullPath);
+      stream.on('data', (chunk) => {
+        sent += chunk.length;
+        const now = Date.now();
+        if (now - lastEmit >= 120) {
+          const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+          transfer.transferredBytes = sent;
+          transfer.speedBps = Math.round(sent / elapsed);
+          transfer.progress = file.size > 0 ? Math.min(0.99, sent / file.size) : 1;
+          transfer.updatedAt = now;
+          lastEmit = now;
+          this._emitState();
+        }
+      });
+      stream.on('error', (err) => {
+        req.destroy(err);
+        reject(err);
+      });
+      stream.pipe(req);
+    });
+  }
+}
+
+module.exports = {
+  ArcDropEngine,
+  PROTO,
+  MULTICAST_GROUP,
+  DISCOVERY_PORT,
+  DEFAULT_HTTP_PORT
+};

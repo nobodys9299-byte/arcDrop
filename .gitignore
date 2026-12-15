@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+apps/desktop/node_modules/
+
+# Build outputs
+dist/
+out/
+build/
+*.apk
+*.aab
+*.exe
+*.msi
+*.blockmap
+apps/desktop/release/
+apps/android/**/build/
+apps/android/.gradle/
+apps/android/local.properties
+
+# Temp / OS / IDE
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.part
+.idea/
+*.iml
+.vscode/
+.env
+.env.*

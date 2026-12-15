@@ -1,0 +1,35 @@
+{
+  "protocol": "arcdrop/1",
+  "version": "1.0.0",
+  "discovery": {
+    "multicastGroup": "239.255.42.99",
+    "port": 45821,
+    "announceIntervalMs": 3000,
+    "peerTimeoutMs": 12000
+  },
+  "http": {
+    "defaultPort": 45820,
+    "portRange": [45820, 45830],
+    "maxFileSizeBytes": 21474836480,
+    "pendingPollIntervalMs": 500,
+    "pendingTimeoutMs": 60000
+  },
+  "brand": {
+    "name": "ArcDrop",
+    "tagline": "Beam anything across phone, TV, and PC.",
+    "colors": {
+      "bg": "#090B12",
+      "surface": "#111522",
+      "surfaceElevated": "#181E30",
+      "border": "#26304A",
+      "textPrimary": "#F5F7FF",
+      "textSecondary": "#94A3B8",
+      "accentCyan": "#22D3EE",
+      "accentIndigo": "#6366F1",
+      "accentViolet": "#8B5CF6",
+      "success": "#10B981",
+      "warning": "#F59E0B",
+      "danger": "#F43F5E"
+    }
+  }
+}

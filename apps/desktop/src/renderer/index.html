@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';" />
+  <title>ArcDrop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient ambient-cyan"></div>
+  <div class="ambient ambient-violet"></div>
+
+  <div class="app-shell">
+    <!-- Custom Titlebar -->
+    <header class="titlebar">
+      <div class="titlebar-brand">
+        <img src="../../assets/icon.png" alt="ArcDrop" class="brand-icon" />
+        <span class="brand-name">ArcDrop</span>
+        <span class="status-pill" id="statusPill">
+          <span class="pulse-dot"></span>
+          <span id="statusText">Starting LAN…</span>
+        </span>
+      </div>
+      <div class="titlebar-actions">
+        <button class="icon-btn" id="btnShowQrTop" title="Show Pairing QR">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 14h3v3h-3zM20 14v3M14 20h7"/></svg>
+        </button>
+        <div class="win-controls" id="winControls">
+          <button class="win-btn" data-win="minimize" aria-label="Minimize">−</button>
+          <button class="win-btn" data-win="maximize" aria-label="Maximize">□</button>
+          <button class="win-btn win-close" data-win="close" aria-label="Hide to tray">×</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Sidebar Rail -->
+      <aside class="sidebar">
+        <nav class="nav-list">
+          <button class="nav-item active" data-view="beam">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 14a8 8 0 0 1 16 0"/><circle cx="4" cy="14" r="2" fill="currentColor"/><circle cx="20" cy="14" r="2" fill="currentColor"/><path d="M12 11v8m0 0-3-3m3 3 3-3"/></svg>
+            <span>Beam</span>
+            <span class="nav-badge" id="peerCountBadge">0</span>
+          </button>
+          <button class="nav-item" data-view="clipboard">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+            <span>Clipboard</span>
+          </button>
+          <button class="nav-item" data-view="inbox">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+            <span>Inbox</span>
+            <span class="nav-badge muted" id="inboxCountBadge">0</span>
+          </button>
+          <button class="nav-item" data-view="history">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+            <span>History</span>
+          </button>
+          <button class="nav-item" data-view="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="self-card">
+          <div class="self-card-top">
+            <div class="self-meta">
+              <div class="self-name" id="selfName">ArcDrop PC</div>
+              <div class="self-sub" id="selfAddr">—</div>
+            </div>
+            <button class="pin-chip" id="btnPinQuick" title="Click to show QR code">
+              <span class="pin-label">PIN</span>
+              <span class="pin-value" id="selfPin">----</span>
+            </button>
+          </div>
+          <button class="btn-secondary full-width" id="btnOpenFolderSide">Open Received Folder</button>
+        </div>
+      </aside>
+
+      <!-- Main Stage -->
+      <main class="stage">
+        <!-- BEAM VIEW -->
+        <section class="view active" id="view-beam">
+          <div class="view-header">
+            <div>
+              <h1>Beam files anywhere</h1>
+              <p class="subtitle">Zero cloud. Instant peer-to-peer transfer across phone, TV, and computer.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn-ghost" id="btnManualPair">Pair by IP / PIN</button>
+              <button class="btn-ghost" id="btnRefreshRadar">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="btn-icon"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                Scan
+              </button>
+            </div>
+          </div>
+
+          <div class="drop-zone" id="dropZone">
+            <div class="drop-ring">
+              <svg viewBox="0 0 128 128" fill="none" class="arc-hero">
+                <defs>
+                  <linearGradient id="gArc" x1="16" y1="64" x2="112" y2="64" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#22D3EE"/>
+                    <stop offset="55%" stop-color="#6366F1"/>
+                    <stop offset="100%" stop-color="#8B5CF6"/>
+                  </linearGradient>
+                </defs>
+                <path d="M28 66 A36 36 0 0 1 100 66" stroke="url(#gArc)" stroke-width="10" stroke-linecap="round"/>
+                <circle cx="28" cy="66" r="8" fill="#22D3EE"/>
+                <circle cx="100" cy="66" r="8" fill="#8B5CF6"/>
+                <path d="M64 62 C75 62 82 70 82 80 C82 90 71 99 64 104 C57 99 46 90 46 80 C46 70 53 62 64 62 Z" fill="url(#gArc)"/>
+              </svg>
+            </div>
+            <div class="drop-copy">
+              <h2>Drop files here to beam</h2>
+              <p>Or click to pick photos, videos, APKs, or documents. Drop directly onto a device card below for 1-step send.</p>
+            </div>
+            <button class="btn-primary" id="btnPickFiles">Select Files</button>
+          </div>
+
+          <div class="staged-strip hidden" id="stagedStrip">
+            <div class="staged-info">
+              <span class="staged-count" id="stagedCount">0 files selected</span>
+              <span class="staged-pills" id="stagedPills"></span>
+            </div>
+            <button class="btn-text" id="btnClearStaged">Clear</button>
+          </div>
+
+          <div class="section-row">
+            <h3 class="section-title">Nearby Devices</h3>
+            <span class="section-hint" id="radarHint">Listening on local Wi-Fi</span>
+          </div>
+
+          <div class="peers-grid" id="peersGrid"></div>
+
+          <div class="transfers-panel hidden" id="transfersPanel">
+            <div class="section-row">
+              <h3 class="section-title">Transfers</h3>
+            </div>
+            <div class="transfers-list" id="transfersList"></div>
+          </div>
+        </section>
+
+        <!-- CLIPBOARD VIEW -->
+        <section class="view" id="view-clipboard">
+          <div class="view-header">
+            <div>
+              <h1>Quick Clipboard & Links</h1>
+              <p class="subtitle">Send a URL, note, or password straight to your phone or TV screen.</p>
+            </div>
+            <button class="btn-ghost" id="btnClearClipboard">Clear</button>
+          </div>
+
+          <div class="card composer-card">
+            <textarea id="clipInput" placeholder="Paste text or a https:// link to beam…"></textarea>
+            <div class="composer-bar">
+              <select id="clipTarget" class="select-input"></select>
+              <button class="btn-primary" id="btnSendClip">Send Snippet</button>
+            </div>
+          </div>
+
+          <div class="list-stack" id="clipboardList"></div>
+        </section>
+
+        <!-- INBOX VIEW -->
+        <section class="view" id="view-inbox">
+          <div class="view-header">
+            <div>
+              <h1>Received Inbox</h1>
+              <p class="subtitle">Files beamed to this computer, verified with SHA-256.</p>
+            </div>
+            <button class="btn-ghost" id="btnOpenInboxFolder">Open Folder</button>
+          </div>
+          <div class="list-stack" id="inboxList"></div>
+        </section>
+
+        <!-- HISTORY VIEW -->
+        <section class="view" id="view-history">
+          <div class="view-header">
+            <div>
+              <h1>Transfer History</h1>
+              <p class="subtitle">Recent sent and received transfers on this device.</p>
+            </div>
+            <button class="btn-ghost" id="btnClearHistory">Clear History</button>
+          </div>
+          <div class="list-stack" id="historyList"></div>
+        </section>
+
+        <!-- SETTINGS VIEW -->
+        <section class="view" id="view-settings">
+          <div class="view-header">
+            <div>
+              <h1>Settings</h1>
+              <p class="subtitle">Personalize how this computer appears on your local Wi-Fi.</p>
+            </div>
+          </div>
+
+          <div class="settings-grid">
+            <div class="card setting-card">
+              <label class="field-label" for="setDeviceName">Device Name</label>
+              <div class="inline-field">
+                <input id="setDeviceName" type="text" class="text-input" maxlength="48" />
+                <button class="btn-primary" id="btnSaveName">Save</button>
+              </div>
+            </div>
+
+            <div class="card setting-card">
+              <div class="toggle-row">
+                <div>
+                  <div class="setting-title">Accepting incoming files</div>
+                  <div class="setting-desc">Hide or pause receiving without quitting ArcDrop.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setAccepting" /><span class="slider"></span></label>
+              </div>
+              <div class="divider"></div>
+              <div class="toggle-row">
+                <div>
+                  <div class="setting-title">Auto-accept from everyone on Wi-Fi</div>
+                  <div class="setting-desc">Skip approval prompt for untrusted devices (home networks only).</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setAutoAccept" /><span class="slider"></span></label>
+              </div>
+            </div>
+
+            <div class="card setting-card">
+              <label class="field-label">Download Folder</label>
+              <div class="inline-field">
+                <input id="setDownloadDir" type="text" class="text-input" readonly />
+                <button class="btn-secondary" id="btnChangeFolder">Browse</button>
+              </div>
+            </div>
+
+            <div class="card setting-card">
+              <div class="toggle-row">
+                <div>
+                  <div class="setting-title">Pairing PIN</div>
+                  <div class="setting-desc">Required when pairing a new phone or TV via QR or IP.</div>
+                </div>
+                <div class="inline-field">
+                  <span class="pin-display" id="settingsPin">----</span>
+                  <button class="btn-secondary" id="btnRotatePin">Rotate</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card setting-card full-span">
+              <div class="setting-title">Trusted Devices</div>
+              <div class="setting-desc" style="margin-bottom:12px">Devices you paired with can beam files without waiting for approval.</div>
+              <div id="trustedList" class="list-stack compact"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- QR & Manual Pair Modal -->
+  <div class="modal-backdrop hidden" id="pairModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Pair a Phone or TV</h2>
+        <button class="icon-btn" id="btnClosePairModal">×</button>
+      </div>
+      <div class="pair-layout">
+        <div class="qr-box">
+          <div class="qr-frame" id="qrContainer">
+            <span class="qr-fallback">Generating QR…</span>
+          </div>
+          <div class="qr-meta">
+            <div class="qr-pin-row">PIN <strong id="modalPin">----</strong></div>
+            <div class="qr-addr" id="modalAddr">—</div>
+          </div>
+        </div>
+        <div class="pair-form">
+          <h3>Connect manually</h3>
+          <p class="subtitle">Useful if your Wi-Fi router blocks automatic discovery.</p>
+          <label class="field-label">Device IP Address</label>
+          <input id="pairHost" class="text-input" placeholder="192.168.1.42" />
+          <div class="row-2">
+            <div>
+              <label class="field-label">Port</label>
+              <input id="pairPort" class="text-input" value="45820" />
+            </div>
+            <div>
+              <label class="field-label">4-digit PIN</label>
+              <input id="pairPin" class="text-input" placeholder="4821" maxlength="4" />
+            </div>
+          </div>
+          <button class="btn-primary full-width" id="btnSubmitPair" style="margin-top:8px">Pair & Trust Device</button>
+          <div class="form-msg" id="pairMsg"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Incoming Transfer Request Modal -->
+  <div class="modal-backdrop hidden" id="incomingModal">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <h2>Incoming Beam</h2>
+      </div>
+      <p class="subtitle" id="incomingFrom">—</p>
+      <div class="incoming-files" id="incomingFiles"></div>
+      <label class="check-row">
+        <input type="checkbox" id="incomingTrust" />
+        <span>Trust this device for faster future transfers</span>
+      </label>
+      <div class="modal-actions">
+        <button class="btn-secondary" id="btnDeclineIncoming">Decline</button>
+        <button class="btn-primary" id="btnAcceptIncoming">Accept</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+  <script src="app.js"></script>
+</body>
+</html>

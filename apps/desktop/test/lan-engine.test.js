@@ -1,0 +1,129 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+const { ArcDropEngine } = require('../src/main/lan-engine');
+const { sanitizeFilename, buildPairUri, parsePairUri } = require('../src/main/utils');
+
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test('sanitizeFilename blocks path traversal and reserved Windows chars', () => {
+  assert.equal(sanitizeFilename('../../etc/passwd'), 'passwd');
+  assert.equal(sanitizeFilename('..\\..\\secret\\file:name?.txt'), 'file_name_.txt');
+  assert.equal(sanitizeFilename('CON'), '_CON');
+  assert.equal(sanitizeFilename('...'), 'arcdrop-file');
+  assert.equal(sanitizeFilename('hello\0world.png'), 'helloworld.png');
+});
+
+test('pair URI round-trip matches protocol spec', () => {
+  const uri = buildPairUri({
+    host: '192.168.1.42',
+    port: 45820,
+    id: 'abc-123',
+    pin: '4821',
+    name: 'Living Room TV',
+    type: 'tv',
+    fingerprint: 'A1B2C3D4'
+  });
+  assert.ok(uri.startsWith('arcdrop://pair?'));
+  const parsed = parsePairUri(uri);
+  assert.equal(parsed.host, '192.168.1.42');
+  assert.equal(parsed.port, 45820);
+  assert.equal(parsed.pin, '4821');
+  assert.equal(parsed.name, 'Living Room TV');
+  assert.equal(parsed.type, 'tv');
+});
+
+test('end-to-end pairing, streaming transfer with SHA-256, collision naming, and clipboard', async () => {
+  const dirA = tempDir('arcdrop-a-');
+  const dirB = tempDir('arcdrop-b-');
+  const dlB = path.join(dirB, 'downloads');
+  const srcFile = path.join(dirA, 'sample-clip.bin');
+  const payload = crypto.randomBytes(512 * 1024 + 137);
+  fs.writeFileSync(srcFile, payload);
+  const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  const sender = new ArcDropEngine({
+    dataDir: dirA,
+    downloadDir: path.join(dirA, 'dl'),
+    httpPort: 0,
+    disableDiscovery: true,
+    deviceName: 'Sender PC',
+    deviceType: 'desktop'
+  });
+  const receiver = new ArcDropEngine({
+    dataDir: dirB,
+    downloadDir: dlB,
+    httpPort: 0,
+    disableDiscovery: true,
+    deviceName: 'Living Room TV',
+    deviceType: 'tv'
+  });
+
+  await sender.start();
+  await receiver.start();
+  try {
+    const tvSelf = receiver.getSelfInfo(true);
+    // Reject wrong PIN
+    await assert.rejects(() => sender.pairWithHost('127.0.0.1', tvSelf.port, '0000'));
+
+    // Pair with valid PIN
+    const pairedPeer = await sender.pairWithHost('127.0.0.1', tvSelf.port, tvSelf.pin);
+    assert.equal(pairedPeer.name, 'Living Room TV');
+
+    // Send binary file twice to verify SHA-256 and collision-safe rename
+    const r1 = await sender.sendFiles(pairedPeer.id, [srcFile]);
+    const r2 = await sender.sendFiles(pairedPeer.id, [srcFile]);
+    assert.equal(r1[0].savedName, 'sample-clip.bin');
+    assert.equal(r2[0].savedName, 'sample-clip (1).bin');
+    assert.equal(r1[0].sha256, expectedSha);
+    assert.equal(r2[0].sha256, expectedSha);
+    assert.equal(fs.readFileSync(path.join(dlB, 'sample-clip.bin')).length, payload.length);
+
+    // Send clipboard snippet
+    const clipRes = await sender.sendClipboard(pairedPeer.id, 'https://example.com/arcdrop');
+    assert.equal(clipRes.ok, true);
+    assert.equal(receiver.state.clipboard[0].isUrl, true);
+    assert.equal(receiver.state.clipboard[0].text, 'https://example.com/arcdrop');
+  } finally {
+    await sender.stop();
+    await receiver.stop();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('interactive approval flow accepts pending request and streams file', async () => {
+  const dirA = tempDir('arcdrop-pa-');
+  const dirB = tempDir('arcdrop-pb-');
+  const srcFile = path.join(dirA, 'notes.txt');
+  fs.writeFileSync(srcFile, 'Hello ArcDrop from Mobile!');
+
+  const sender = new ArcDropEngine({ dataDir: dirA, downloadDir: path.join(dirA, 'dl'), httpPort: 0, disableDiscovery: true, deviceName: 'Pixel' });
+  const receiver = new ArcDropEngine({ dataDir: dirB, downloadDir: path.join(dirB, 'dl'), httpPort: 0, disableDiscovery: true, deviceName: 'Desktop' });
+
+  receiver.on('incoming-request', (req) => {
+    setTimeout(() => receiver.respondToSession(req.sessionId, true, true), 150);
+  });
+
+  await sender.start();
+  await receiver.start();
+  try {
+    const peer = await sender.probeHost('127.0.0.1', receiver.httpPort);
+    const res = await sender.sendFiles(peer.id, [srcFile]);
+    assert.equal(res[0].savedName, 'notes.txt');
+    assert.equal(fs.readFileSync(path.join(dirB, 'dl', 'notes.txt'), 'utf8'), 'Hello ArcDrop from Mobile!');
+  } finally {
+    await sender.stop();
+    await receiver.stop();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});

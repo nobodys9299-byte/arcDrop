@@ -1,0 +1,111 @@
+name: Build ArcDrop Suite
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android-apks:
+    name: Build Mobile & TV APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 34 & build-tools
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build ArcDrop Mobile & TV Debug APKs
+        working-directory: apps/android
+        run: gradle :mobile:assembleDebug :tv:assembleDebug --no-daemon -Dorg.gradle.jvmargs="-Xmx2560m -Dfile.encoding=UTF-8" -Dorg.gradle.workers.max=2
+
+      - name: Rename APKs for clarity
+        run: |
+          mkdir -p out-apks
+          cp apps/android/mobile/build/outputs/apk/debug/mobile-debug.apk out-apks/ArcDrop-Mobile.apk
+          cp apps/android/tv/build/outputs/apk/debug/tv-debug.apk out-apks/ArcDrop-TV.apk
+
+      - name: Upload ArcDrop Mobile APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArcDrop-Mobile-APK
+          path: out-apks/ArcDrop-Mobile.apk
+
+      - name: Upload ArcDrop TV APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArcDrop-TV-APK
+          path: out-apks/ArcDrop-TV.apk
+
+  desktop-windows:
+    name: Test & Build Desktop (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Desktop dependencies
+        working-directory: apps/desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Run LAN protocol tests
+        working-directory: apps/desktop
+        run: npm test
+
+      - name: Build Windows portable & installer
+        working-directory: apps/desktop
+        run: npx electron-builder --win --publish never
+
+      - name: Upload ArcDrop Desktop (Windows)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArcDrop-Desktop-Windows
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.blockmap
+
+  release:
+    name: Publish GitHub Release (on tags)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ android-apks, desktop-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/ArcDrop-Mobile-APK/*.apk
+            artifacts/ArcDrop-TV-APK/*.apk
+            artifacts/ArcDrop-Desktop-Windows/*.exe
