@@ -73,7 +73,7 @@ fun QrScannerView(
                     runCatching {
                         val provider = future.get()
                         val preview = Preview.Builder().build().also {
-                            it.surfaceProvider = previewView.surfaceProvider
+                            it.setSurfaceProvider(previewView.surfaceProvider)
                         }
                         val analysis = ImageAnalysis.Builder()
                             .setTargetResolution(Size(640, 480))
