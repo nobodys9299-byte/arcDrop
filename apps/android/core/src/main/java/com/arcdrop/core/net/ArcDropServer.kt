@@ -5,6 +5,7 @@ import com.arcdrop.core.model.DeviceInfo
 import com.arcdrop.core.model.DeviceType
 import com.arcdrop.core.model.InboxItem
 import com.arcdrop.core.model.IncomingSession
+import com.arcdrop.core.model.RemoteFileItem
 import com.arcdrop.core.model.TransferFileSpec
 import com.arcdrop.core.model.TransferProgress
 import com.google.gson.Gson
