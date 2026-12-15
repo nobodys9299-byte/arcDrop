@@ -82,6 +82,8 @@ async function main() {
       try {
         switch (action) {
           case 'discover': engine.triggerDiscovery(); return sendJson(res, 200, { ok: true });
+          case 'list-peer-files': return sendJson(res, 200, { items: await engine.listPeerFiles(body.peerId) });
+          case 'receive-peer-files': return sendJson(res, 200, { items: await engine.receiveFilesFromPeer(body.peerId, body.items) });
           case 'pair': return sendJson(res, 200, await engine.pairWithHost(body.host, Number(body.port) || 45820, body.pin));
           case 'probe': return sendJson(res, 200, await engine.probeHost(body.host, Number(body.port) || 45820));
           case 'send-clipboard': return sendJson(res, 200, await engine.sendClipboard(body.peerId, body.text));

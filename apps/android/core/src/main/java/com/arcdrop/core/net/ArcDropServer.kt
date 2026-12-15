@@ -40,9 +40,11 @@ class ArcDropServer(
         fun isAutoAccept(): Boolean
         fun isAccepting(): Boolean
         fun isAuthorized(fromId: String?, pin: String?, token: String?): Boolean
+        fun isTokenValid(token: String?): Boolean
         fun onPairedDevice(id: String, name: String, type: String, platform: String, fingerprint: String, token: String)
         fun downloadDir(): File
         fun inboxItems(): List<InboxItem>
+        fun openDownloadStream(id: String): Pair<InboxItem, InputStream>?
         fun onSessionCreated(session: IncomingSession, autoAccepted: Boolean)
         fun onSessionCompleted(session: IncomingSession)
         fun onTransferProgress(progress: TransferProgress)
@@ -305,6 +307,11 @@ class ArcDropServer(
         }
 
         if (method == "GET" && path == "/api/v1/inbox") {
+            val token = query["token"] ?: headers["x-arcdrop-token"]
+            if (!callbacks.isAccepting() || (!callbacks.isAutoAccept() && !callbacks.isTokenValid(token))) {
+                sendJson(output, 403, mapOf("ok" to false, "error" to "Connect/pair with PIN first to receive files"))
+                return
+            }
             val publicItems = callbacks.inboxItems().map {
                 mapOf(
                     "id" to it.id,
@@ -322,22 +329,27 @@ class ArcDropServer(
         }
 
         if (method == "GET" && path.startsWith("/api/v1/download/")) {
+            val token = query["token"] ?: headers["x-arcdrop-token"]
+            if (!callbacks.isAccepting() || (!callbacks.isAutoAccept() && !callbacks.isTokenValid(token))) {
+                sendJson(output, 403, mapOf("ok" to false, "error" to "Connect/pair with PIN first to receive files"))
+                return
+            }
             val id = URLDecoder.decode(path.removePrefix("/api/v1/download/"), "UTF-8")
-            val item = callbacks.inboxItems().firstOrNull { it.id == id }
-            val file = item?.let { File(it.path) }
-            if (item == null || file == null || !file.exists()) {
+            val opened = callbacks.openDownloadStream(id)
+            if (opened == null) {
                 sendJson(output, 404, mapOf("ok" to false, "error" to "File not found"))
                 return
             }
+            val (item, stream) = opened
             val header = buildString {
                 append("HTTP/1.1 200 OK\r\n")
                 append("Content-Type: ${item.mime}\r\n")
-                append("Content-Length: ${file.length()}\r\n")
+                if (item.size > 0L) append("Content-Length: ${item.size}\r\n")
                 append("Content-Disposition: attachment; filename=\"${NetUtils.sanitizeFilename(item.name)}\"\r\n")
                 append("Connection: close\r\n\r\n")
             }
             output.write(header.toByteArray(Charsets.US_ASCII))
-            BufferedInputStream(FileInputStream(file), 512 * 1024).use { it.copyTo(output, 512 * 1024) }
+            BufferedInputStream(stream, 512 * 1024).use { it.copyTo(output, 512 * 1024) }
             output.flush()
             return
         }

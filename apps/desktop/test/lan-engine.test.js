@@ -92,6 +92,14 @@ test('end-to-end pairing, streaming transfer with SHA-256, collision naming, and
     assert.equal(clipRes.ok, true);
     assert.equal(receiver.state.clipboard[0].isUrl, true);
     assert.equal(receiver.state.clipboard[0].text, 'https://example.com/arcdrop');
+
+    // Receive / pull file back from TV to sender (Desktop/Mobile Receive button flow)
+    const tvFiles = await sender.listPeerFiles(pairedPeer.id);
+    assert.ok(tvFiles.length >= 1);
+    const pulled = await sender.receiveFilesFromPeer(pairedPeer.id, [tvFiles[0]]);
+    assert.equal(pulled.length, 1);
+    assert.equal(pulled[0].sha256, expectedSha);
+    assert.equal(fs.readFileSync(pulled[0].path).length, payload.length);
   } finally {
     await sender.stop();
     await receiver.stop();

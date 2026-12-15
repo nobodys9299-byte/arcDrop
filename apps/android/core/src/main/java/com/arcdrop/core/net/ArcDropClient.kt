@@ -5,7 +5,9 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.arcdrop.core.model.DeviceInfo
 import com.arcdrop.core.model.DeviceType
+import com.arcdrop.core.model.InboxItem
 import com.arcdrop.core.model.PeerDevice
+import com.arcdrop.core.model.RemoteFileItem
 import com.arcdrop.core.model.TransferProgress
 import com.google.gson.Gson
 import com.google.gson.JsonObject
@@ -20,11 +22,14 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
@@ -332,6 +337,172 @@ class ArcDropClient(private val context: Context) {
             http.newCall(doneReq).execute().close()
         }
         shas
+    }
+
+    suspend fun listPeerFiles(peer: PeerDevice, token: String?): List<RemoteFileItem> = withContext(Dispatchers.IO) {
+        val qs = if (!token.isNullOrBlank()) "?token=${enc(token)}" else ""
+        val builder = Request.Builder().url("http://${peer.host}:${peer.port}/api/v1/inbox$qs").get()
+        if (!token.isNullOrBlank()) builder.header("X-ArcDrop-Token", token)
+        http.newCall(builder.build()).execute().use { res ->
+            val raw = res.body?.string().orEmpty()
+            val obj = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull() ?: JsonObject()
+            if (!res.isSuccessful) {
+                throw IllegalStateException(obj.get("error")?.asString ?: "Could not load files (${res.code})")
+            }
+            val arr = obj.getAsJsonArray("items") ?: return@withContext emptyList()
+            val out = mutableListOf<RemoteFileItem>()
+            for (i in 0 until arr.size()) {
+                val it = arr[i].asJsonObject
+                val id = it.get("id")?.asString ?: continue
+                val name = NetUtils.sanitizeFilename(it.get("name")?.asString ?: "file")
+                out.add(
+                    RemoteFileItem(
+                        id = id,
+                        name = name,
+                        size = (it.get("size")?.asLong ?: 0L).coerceAtLeast(0L),
+                        mime = it.get("mime")?.asString ?: NetUtils.guessMime(name),
+                        sha256 = it.get("sha256")?.asString.orEmpty(),
+                        fromName = it.get("fromName")?.asString ?: peer.name,
+                        receivedAt = it.get("receivedAt")?.asLong ?: 0L
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    suspend fun downloadPeerFile(
+        peer: PeerDevice,
+        item: RemoteFileItem,
+        downloadDir: File,
+        token: String?,
+        onProgress: (TransferProgress) -> Unit
+    ): InboxItem = withContext(Dispatchers.IO) {
+        val tid = "pull-${UUID.randomUUID()}"
+        val startNano = System.nanoTime()
+        val qs = if (!token.isNullOrBlank()) "?token=${enc(token)}" else ""
+        val builder = Request.Builder()
+            .url("http://${peer.host}:${peer.port}/api/v1/download/${enc(item.id)}$qs")
+            .get()
+        if (!token.isNullOrBlank()) builder.header("X-ArcDrop-Token", token)
+
+        val target = NetUtils.resolveUniqueFile(downloadDir, item.name)
+        val part = File(target.parentFile, "${target.name}.part")
+        var totalBytes = item.size
+        var received = 0L
+
+        onProgress(
+            TransferProgress(
+                id = tid,
+                direction = "receive",
+                peerName = peer.name,
+                peerType = peer.type,
+                fileName = target.name,
+                totalBytes = totalBytes,
+                transferredBytes = 0,
+                speedBps = 0,
+                progress = 0f,
+                status = "active"
+            )
+        )
+
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            http.newCall(builder.build()).execute().use { res ->
+                if (!res.isSuccessful) {
+                    throw IllegalStateException("Download failed (${res.code})")
+                }
+                val body = res.body ?: throw IllegalStateException("Empty response")
+                if (totalBytes <= 0L && body.contentLength() > 0L) {
+                    totalBytes = body.contentLength()
+                }
+                BufferedInputStream(body.byteStream(), 512 * 1024).use { ins ->
+                    BufferedOutputStream(FileOutputStream(part), 512 * 1024).use { out ->
+                        val buf = ByteArray(256 * 1024)
+                        var lastEmitMs = 0L
+                        while (true) {
+                            val r = ins.read(buf)
+                            if (r <= 0) break
+                            digest.update(buf, 0, r)
+                            out.write(buf, 0, r)
+                            received += r
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastEmitMs >= 100L) {
+                                val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                onProgress(
+                                    TransferProgress(
+                                        id = tid,
+                                        direction = "receive",
+                                        peerName = peer.name,
+                                        peerType = peer.type,
+                                        fileName = target.name,
+                                        totalBytes = totalBytes,
+                                        transferredBytes = received,
+                                        speedBps = (received / elapsedSec).toLong(),
+                                        progress = if (totalBytes > 0L) (received.toFloat() / totalBytes).coerceIn(0f, 0.99f) else 0.5f,
+                                        status = "active",
+                                        updatedAt = nowMs
+                                    )
+                                )
+                                lastEmitMs = nowMs
+                            }
+                        }
+                    }
+                }
+            }
+            if (!part.renameTo(target)) {
+                part.copyTo(target, overwrite = true)
+                part.delete()
+            }
+            val sha = NetUtils.sha256Hex(digest)
+            val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.02)
+            val finalSize = if (totalBytes > 0L) totalBytes else received
+            val nowMs = System.currentTimeMillis()
+            onProgress(
+                TransferProgress(
+                    id = tid,
+                    direction = "receive",
+                    peerName = peer.name,
+                    peerType = peer.type,
+                    fileName = target.name,
+                    totalBytes = finalSize,
+                    transferredBytes = received,
+                    speedBps = (received / elapsedSec).toLong(),
+                    progress = 1f,
+                    status = "completed",
+                    updatedAt = nowMs
+                )
+            )
+            InboxItem(
+                id = UUID.randomUUID().toString(),
+                name = target.name,
+                size = received,
+                mime = item.mime,
+                sha256 = sha,
+                path = target.absolutePath,
+                fromName = peer.name,
+                fromType = peer.type.wire,
+                receivedAt = nowMs
+            )
+        } catch (e: Exception) {
+            part.delete()
+            onProgress(
+                TransferProgress(
+                    id = tid,
+                    direction = "receive",
+                    peerName = peer.name,
+                    peerType = peer.type,
+                    fileName = target.name,
+                    totalBytes = totalBytes,
+                    transferredBytes = received,
+                    speedBps = 0,
+                    progress = 0f,
+                    status = "failed",
+                    error = e.message
+                )
+            )
+            throw e
+        }
     }
 
     private fun enc(v: String) = URLEncoder.encode(v, "UTF-8")

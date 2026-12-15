@@ -33,8 +33,10 @@ function createBridge() {
     },
     pickFolder: async () => null,
     sendFiles: async () => {
-      throw new Error('Launch with Electron (npm start) to beam local files from disk.');
+      throw new Error('Launch with Electron (npm start) to send local files from disk.');
     },
+    listPeerFiles: async (peerId) => (await post('list-peer-files', { peerId })).items || [],
+    receivePeerFiles: (payload) => post('receive-peer-files', payload),
     sendClipboard: (payload) => post('send-clipboard', payload),
     pair: (payload) => post('pair', payload),
     probe: (payload) => post('probe', payload),
@@ -59,6 +61,8 @@ const api = createBridge();
 let state = null;
 let stagedPaths = [];
 let activeIncomingId = null;
+let activeReceivePeerId = null;
+let activeReceiveItems = [];
 
 const $ = (id) => document.getElementById(id);
 
@@ -165,7 +169,6 @@ function render(snapshot) {
   $('selfAddr').textContent = `${self.host}:${self.port}`;
   $('selfPin').textContent = self.pin;
   $('peerCountBadge').textContent = String(peers.length);
-  $('inboxCountBadge').textContent = String(inbox.length);
 
   // Settings sync (avoid stomping while typing)
   if (document.activeElement !== $('setDeviceName')) {
@@ -203,6 +206,7 @@ function render(snapshot) {
         <div class="peer-meta" style="font-size:11.5px">${escapeHtml(p.host)}:${p.port} • ${escapeHtml(p.fingerprint || '')}</div>
         <div class="peer-actions">
           <button class="btn-primary" data-send-peer="${escapeHtml(p.id)}">${stagedPaths.length ? `Send ${stagedPaths.length} File${stagedPaths.length === 1 ? '' : 's'}` : 'Send Files'}</button>
+          ${p.type === 'tv' ? `<button class="btn-secondary" data-receive-peer="${escapeHtml(p.id)}">Receive</button>` : ''}
         </div>
       </div>
     `).join('');
@@ -221,6 +225,14 @@ function render(snapshot) {
         } catch (err) {
           showToast(err.message, 'error');
         }
+      });
+    });
+
+    grid.querySelectorAll('[data-receive-peer]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const peerId = btn.getAttribute('data-receive-peer');
+        const peer = peers.find((p) => p.id === peerId);
+        if (peer) openReceiveModal(peer);
       });
     });
 
@@ -309,28 +321,9 @@ function render(snapshot) {
     b.addEventListener('click', () => api.openUrl(b.getAttribute('data-open-url')));
   });
 
-  // Inbox
-  $('inboxList').innerHTML = inbox.length === 0
-    ? `<div class="empty-state"><h4>Inbox is empty</h4><p>Files beamed from your phone or TV land right here.</p></div>`
-    : inbox.map((i) => `
-      <div class="list-row">
-        <span class="dir-badge in">IN</span>
-        <div class="list-main">
-          <div class="list-title">${escapeHtml(i.name)}</div>
-          <div class="list-sub">${formatBytes(i.size)} • From ${escapeHtml(i.fromName)} • ${new Date(i.receivedAt).toLocaleString()}</div>
-        </div>
-        <div class="list-actions">
-          <button class="btn-secondary" data-open-file="${escapeHtml(i.path)}">Open</button>
-          <button class="btn-ghost" data-reveal-file="${escapeHtml(i.path)}">Folder</button>
-        </div>
-      </div>
-    `).join('');
-  $('inboxList').querySelectorAll('[data-open-file]').forEach((b) => b.addEventListener('click', () => api.openFile(b.getAttribute('data-open-file'))));
-  $('inboxList').querySelectorAll('[data-reveal-file]').forEach((b) => b.addEventListener('click', () => api.revealFile(b.getAttribute('data-reveal-file'))));
-
-  // History
+  // History with Open & Folder buttons (replaces separate Inbox view)
   $('historyList').innerHTML = history.length === 0
-    ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Completed sends and receives will appear here with SHA-256 verification.</p></div>`
+    ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent and received files will appear here with quick Open and Folder buttons.</p></div>`
     : history.map((h) => `
       <div class="list-row">
         <span class="dir-badge ${h.direction === 'send' ? 'out' : 'in'}">${h.direction === 'send' ? 'SENT' : 'RECV'}</span>
@@ -338,8 +331,16 @@ function render(snapshot) {
           <div class="list-title">${escapeHtml(h.fileName)}</div>
           <div class="list-sub">${formatBytes(h.size)} • ${h.direction === 'send' ? 'To' : 'From'} ${escapeHtml(h.peerName)} • ${new Date(h.timestamp).toLocaleString()} ${h.sha256 ? `• SHA ${escapeHtml(h.sha256.slice(0, 8))}` : ''}</div>
         </div>
+        ${h.path ? `
+          <div class="list-actions">
+            <button class="btn-secondary" data-open-file="${escapeHtml(h.path)}">Open</button>
+            <button class="btn-ghost" data-reveal-file="${escapeHtml(h.path)}">Folder</button>
+          </div>
+        ` : ''}
       </div>
     `).join('');
+  $('historyList').querySelectorAll('[data-open-file]').forEach((b) => b.addEventListener('click', () => api.openFile(b.getAttribute('data-open-file'))));
+  $('historyList').querySelectorAll('[data-reveal-file]').forEach((b) => b.addEventListener('click', () => api.revealFile(b.getAttribute('data-reveal-file'))));
 
   // Trusted devices
   $('trustedList').innerHTML = trustedDevices.length === 0
@@ -405,8 +406,68 @@ $('btnClosePairModal').addEventListener('click', () => $('pairModal').classList.
 $('btnRefreshRadar').addEventListener('click', () => { api.discover(); showToast('Scanning local Wi-Fi…', 'info'); });
 $('btnPickFiles').addEventListener('click', async () => setStaged([...stagedPaths, ...(await api.pickFiles())]));
 $('btnClearStaged').addEventListener('click', () => setStaged([]));
+async function openReceiveModal(peer) {
+  activeReceivePeerId = peer.id;
+  activeReceiveItems = [];
+  $('receiveModalTitle').textContent = `Receive from ${peer.name}`;
+  $('receiveFilesList').innerHTML = `<div class="setting-desc">Loading files from ${escapeHtml(peer.name)}…</div>`;
+  $('btnReceiveAll').classList.add('hidden');
+  $('receiveModal').classList.remove('hidden');
+  try {
+    const items = await api.listPeerFiles(peer.id);
+    activeReceiveItems = items;
+    if (items.length === 0) {
+      $('receiveFilesList').innerHTML = `<div class="setting-desc">No files ready on ${escapeHtml(peer.name)} yet. Open ArcDrop TV → Inbox → Add Files to Share.</div>`;
+      return;
+    }
+    $('btnReceiveAll').classList.remove('hidden');
+    $('btnReceiveAll').textContent = `Receive All (${items.length})`;
+    $('receiveFilesList').innerHTML = items.map((f, idx) => `
+      <div class="incoming-file-row" style="align-items:center;gap:10px">
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.name)}</div>
+          <div style="color:var(--text-muted);font-size:11.5px">${formatBytes(f.size)}</div>
+        </div>
+        <button class="btn-primary" style="padding:6px 12px;font-size:12px" data-pull-idx="${idx}">Get</button>
+      </div>
+    `).join('');
+    $('receiveFilesList').querySelectorAll('[data-pull-idx]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const item = activeReceiveItems[Number(b.getAttribute('data-pull-idx'))];
+        if (!item) return;
+        $('receiveModal').classList.add('hidden');
+        try {
+          await api.receivePeerFiles({ peerId: peer.id, items: [item] });
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+    });
+  } catch (err) {
+    $('receiveFilesList').innerHTML = `<div class="form-msg err">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+$('btnCloseReceiveModal').addEventListener('click', () => $('receiveModal').classList.add('hidden'));
+$('btnCancelReceive').addEventListener('click', () => $('receiveModal').classList.add('hidden'));
+$('btnRefreshTvFiles').addEventListener('click', () => {
+  const peer = state?.peers?.find((p) => p.id === activeReceivePeerId);
+  if (peer) openReceiveModal(peer);
+});
+$('btnReceiveAll').addEventListener('click', async () => {
+  if (!activeReceivePeerId || activeReceiveItems.length === 0) return;
+  const pid = activeReceivePeerId;
+  const list = activeReceiveItems;
+  $('receiveModal').classList.add('hidden');
+  try {
+    await api.receivePeerFiles({ peerId: pid, items: list });
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+});
+
 $('btnOpenFolderSide').addEventListener('click', () => api.openFolder());
-$('btnOpenInboxFolder').addEventListener('click', () => api.openFolder());
+$('btnOpenHistoryFolder').addEventListener('click', () => api.openFolder());
 $('btnClearHistory').addEventListener('click', () => api.clearHistory());
 $('btnClearClipboard').addEventListener('click', () => api.clearClipboard());
 

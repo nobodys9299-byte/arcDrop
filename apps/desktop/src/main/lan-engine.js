@@ -456,6 +456,11 @@ class ArcDropEngine extends EventEmitter {
     return false;
   }
 
+  _isTokenValid(token) {
+    if (!token) return false;
+    return Object.values(this.state.trustedDevices).some(d => safeEqual(token, d.token));
+  }
+
   async _handleHttpRequest(req, res) {
     const url = new URL(req.url || '/', `http://127.0.0.1:${this.httpPort}`);
     const pathname = url.pathname;
@@ -761,6 +766,10 @@ class ArcDropEngine extends EventEmitter {
     }
 
     if (method === 'GET' && pathname === '/api/v1/inbox') {
+      const token = url.searchParams.get('token') || req.headers['x-arcdrop-token'] || '';
+      if (!this.state.accepting || (!this.state.autoAccept && !this._isTokenValid(token))) {
+        return this._sendJson(res, 403, { ok: false, error: 'Pair with PIN first to receive files' });
+      }
       return this._sendJson(res, 200, {
         items: this.state.inbox.map(({ path: _p, ...rest }) => rest)
       });
@@ -768,6 +777,10 @@ class ArcDropEngine extends EventEmitter {
 
     const dlMatch = pathname.match(/^\/api\/v1\/download\/([^/]+)$/);
     if (method === 'GET' && dlMatch) {
+      const token = url.searchParams.get('token') || req.headers['x-arcdrop-token'] || '';
+      if (!this.state.accepting || (!this.state.autoAccept && !this._isTokenValid(token))) {
+        return this._sendJson(res, 403, { ok: false, error: 'Pair with PIN first to receive files' });
+      }
       const id = decodeURIComponent(dlMatch[1]);
       const item = this.state.inbox.find(i => i.id === id);
       if (!item || !item.path || !fs.existsSync(item.path)) {
@@ -779,7 +792,7 @@ class ArcDropEngine extends EventEmitter {
         'Content-Length': stat.size,
         'Content-Disposition': `attachment; filename="${sanitizeFilename(item.name)}"`
       });
-      fs.createReadStream(item.path).pipe(res);
+      fs.createReadStream(item.path, { highWaterMark: 1024 * 1024 }).pipe(res);
       return;
     }
 
@@ -881,6 +894,200 @@ class ArcDropEngine extends EventEmitter {
     const peer = { ...res.data, host, port: Number(port) };
     this.addOrUpdatePeer(peer);
     return this.peers.get(peer.id);
+  }
+
+  async listPeerFiles(peerId) {
+    const peer = this.peers.get(peerId);
+    if (!peer) throw new Error('Peer is no longer reachable');
+    const trusted = this.state.trustedDevices[peerId];
+    const qs = trusted?.token ? `?token=${encodeURIComponent(trusted.token)}` : '';
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: peer.host,
+        port: peer.port,
+        path: `/api/v1/inbox${qs}`,
+        method: 'GET',
+        timeout: 8000,
+        headers: trusted?.token ? { 'X-ArcDrop-Token': trusted.token } : {}
+      }, (resp) => {
+        const chunks = [];
+        resp.on('data', c => chunks.push(c));
+        resp.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            resolve({ status: resp.statusCode, data: parsed });
+          } catch {
+            resolve({ status: resp.statusCode, data: {} });
+          }
+        });
+      });
+      req.on('timeout', () => req.destroy(new Error('Request timed out')));
+      req.on('error', reject);
+      req.end();
+    });
+    if (res.status !== 200) {
+      throw new Error(res.data?.error || `Could not load files (HTTP ${res.status})`);
+    }
+    return Array.isArray(res.data.items) ? res.data.items : [];
+  }
+
+  async receiveFilesFromPeer(peerId, items = []) {
+    const peer = this.peers.get(peerId);
+    if (!peer) throw new Error('Peer is no longer reachable');
+    if (!Array.isArray(items) || items.length === 0) throw new Error('No files selected');
+    const trusted = this.state.trustedDevices[peerId];
+    const saved = [];
+    for (const item of items) {
+      const result = await this._downloadSingleFile(peer, item, trusted?.token || '');
+      saved.push(result);
+    }
+    this.emit('toast', { kind: 'success', message: `Received ${saved.length} file(s) from ${peer.name}` });
+    return saved;
+  }
+
+  _downloadSingleFile(peer, item, token) {
+    return new Promise((resolve, reject) => {
+      fs.mkdirSync(this.state.downloadDir, { recursive: true });
+      const { fullPath, savedName } = resolveUniquePath(this.state.downloadDir, item.name || 'file');
+      const partPath = `${fullPath}.part`;
+      const transferId = `pull-${crypto.randomUUID()}`;
+      const startedAt = Date.now();
+      let declaredSize = Math.max(0, Number(item.size) || 0);
+      let receivedBytes = 0;
+      let lastEmit = 0;
+
+      const transfer = {
+        id: transferId,
+        direction: 'receive',
+        peerName: peer.name,
+        peerType: peer.type,
+        fileName: savedName,
+        totalBytes: declaredSize,
+        transferredBytes: 0,
+        speedBps: 0,
+        etaSeconds: 0,
+        progress: 0,
+        status: 'active',
+        updatedAt: startedAt
+      };
+      this.transfers.set(transferId, transfer);
+      this._emitState();
+
+      const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+      const req = http.request({
+        hostname: peer.host,
+        port: peer.port,
+        path: `/api/v1/download/${encodeURIComponent(item.id)}${qs}`,
+        method: 'GET',
+        agent: this.httpAgent,
+        headers: token ? { 'X-ArcDrop-Token': token } : {}
+      }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          transfer.status = 'failed';
+          transfer.error = `HTTP ${res.statusCode}`;
+          transfer.updatedAt = Date.now();
+          this._emitState();
+          return reject(new Error(`Download failed (HTTP ${res.statusCode})`));
+        }
+        if (declaredSize <= 0 && res.headers['content-length']) {
+          declaredSize = Math.max(0, Number(res.headers['content-length']) || 0);
+          transfer.totalBytes = declaredSize;
+        }
+        const hash = crypto.createHash('sha256');
+        const out = fs.createWriteStream(partPath, { highWaterMark: 1024 * 1024 });
+        let failed = false;
+        const fail = (err) => {
+          if (failed) return;
+          failed = true;
+          out.destroy();
+          fs.unlink(partPath, () => {});
+          transfer.status = 'failed';
+          transfer.error = err.message;
+          transfer.updatedAt = Date.now();
+          this._emitState();
+          reject(err);
+        };
+        res.on('data', (chunk) => {
+          receivedBytes += chunk.length;
+          hash.update(chunk);
+          const now = Date.now();
+          if (now - lastEmit >= 100) {
+            const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+            const speedBps = Math.round(receivedBytes / elapsed);
+            transfer.transferredBytes = receivedBytes;
+            transfer.speedBps = speedBps;
+            transfer.etaSeconds = declaredSize > receivedBytes && speedBps > 0 ? Math.max(1, Math.round((declaredSize - receivedBytes) / speedBps)) : 0;
+            transfer.progress = declaredSize > 0 ? Math.min(0.99, receivedBytes / declaredSize) : 0.5;
+            transfer.updatedAt = now;
+            lastEmit = now;
+            this._emitState();
+          }
+        });
+        res.on('error', fail);
+        out.on('error', fail);
+        out.on('finish', () => {
+          if (failed) return;
+          fs.rename(partPath, fullPath, (renameErr) => {
+            if (renameErr) return fail(renameErr);
+            const sha256 = hash.digest('hex');
+            const now = Date.now();
+            const elapsed = Math.max(0.02, (now - startedAt) / 1000);
+            transfer.transferredBytes = receivedBytes;
+            transfer.totalBytes = declaredSize || receivedBytes;
+            transfer.speedBps = Math.round(receivedBytes / elapsed);
+            transfer.etaSeconds = 0;
+            transfer.progress = 1;
+            transfer.status = 'completed';
+            transfer.savedPath = fullPath;
+            transfer.updatedAt = now;
+
+            const inboxItem = {
+              id: crypto.randomUUID(),
+              name: savedName,
+              size: receivedBytes,
+              mime: item.mime || guessMime(savedName),
+              sha256,
+              path: fullPath,
+              fromName: peer.name,
+              fromType: peer.type,
+              receivedAt: now
+            };
+            this.state.inbox.unshift(inboxItem);
+            this.state.history.unshift({
+              id: inboxItem.id,
+              direction: 'receive',
+              fileName: savedName,
+              size: receivedBytes,
+              peerName: peer.name,
+              peerType: peer.type,
+              path: fullPath,
+              sha256,
+              status: 'completed',
+              timestamp: now
+            });
+            this.state.history = this.state.history.slice(0, 120);
+            this.state.inbox = this.state.inbox.slice(0, 200);
+            this._saveState();
+            this.emit('file-received', inboxItem);
+            this._emitState();
+            resolve(inboxItem);
+          });
+        });
+        res.pipe(out);
+      });
+      req.on('socket', (sock) => {
+        try { sock.setNoDelay(true); } catch { /* ignore */ }
+      });
+      req.on('error', (err) => {
+        transfer.status = 'failed';
+        transfer.error = err.message;
+        transfer.updatedAt = Date.now();
+        this._emitState();
+        reject(err);
+      });
+      req.end();
+    });
   }
 
   async sendClipboard(peerId, text) {

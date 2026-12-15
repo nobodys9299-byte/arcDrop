@@ -142,6 +142,16 @@ data class PairPayload(
     val fingerprint: String
 )
 
+data class RemoteFileItem(
+    val id: String,
+    val name: String,
+    val size: Long,
+    val mime: String,
+    val sha256: String = "",
+    val fromName: String = "",
+    val receivedAt: Long = 0L
+)
+
 data class ToastEvent(
     val id: Long = System.nanoTime(),
     val message: String,

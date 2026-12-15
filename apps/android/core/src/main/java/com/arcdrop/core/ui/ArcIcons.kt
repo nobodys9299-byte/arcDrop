@@ -110,6 +110,16 @@ object ArcIcons {
         }
     }
 
+    val Download: ImageVector by lazy {
+        strokeIcon("Download") {
+            linePath(this) {
+                moveTo(12f, 4f); lineTo(12f, 16f)
+                moveTo(7f, 11f); lineTo(12f, 16f); lineTo(17f, 11f)
+                moveTo(4f, 17f); lineTo(4f, 20f); lineTo(20f, 20f); lineTo(20f, 17f)
+            }
+        }
+    }
+
     val Spark: ImageVector by lazy {
         strokeIcon("Spark") {
             linePath(this) {

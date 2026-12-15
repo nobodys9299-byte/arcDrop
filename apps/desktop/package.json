@@ -1,6 +1,6 @@
 {
   "name": "arcdrop-desktop",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "ArcDrop Desktop — sleek local Wi-Fi file beam for Windows, macOS, and Linux",
   "main": "src/main/electron-main.js",
   "author": "ArcDrop",

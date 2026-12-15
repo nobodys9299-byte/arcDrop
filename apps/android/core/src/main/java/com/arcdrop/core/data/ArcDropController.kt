@@ -13,6 +13,7 @@ import com.arcdrop.core.model.HistoryEntry
 import com.arcdrop.core.model.InboxItem
 import com.arcdrop.core.model.IncomingSession
 import com.arcdrop.core.model.PeerDevice
+import com.arcdrop.core.model.RemoteFileItem
 import com.arcdrop.core.model.ToastEvent
 import com.arcdrop.core.model.TransferProgress
 import com.arcdrop.core.model.TrustedDevice
@@ -52,16 +53,28 @@ class ArcDropController(
     private val peersMap = ConcurrentHashMap<String, PeerDevice>()
     private val trustedMap = ConcurrentHashMap<String, TrustedDevice>()
     private val transfersMap = ConcurrentHashMap<String, TransferProgress>()
+    private val sharedUrisById = ConcurrentHashMap<String, Uri>()
     private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<IncomingSession>()
 
     private val deviceId: String = prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
         prefs.edit().putString("device_id", it).apply()
     }
     private val fingerprint: String = NetUtils.fingerprintOf(deviceId)
-    private val downloadFolder: File = File(
+    private val appDownloadFolder: File = File(
         appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
         "ArcDrop"
     ).apply { mkdirs() }
+    @Volatile
+    private var downloadFolder: File = resolveInitialDownloadDir()
+
+    private fun resolveInitialDownloadDir(): File {
+        val saved = prefs.getString("download_dir", null)
+        if (!saved.isNullOrBlank()) {
+            val f = File(saved)
+            if (runCatching { f.mkdirs(); f.exists() && f.canWrite() }.getOrDefault(false)) return f
+        }
+        return appDownloadFolder
+    }
 
     private val _state = MutableStateFlow(
         ArcDropState(
@@ -95,6 +108,11 @@ class ArcDropController(
             return false
         }
 
+        override fun isTokenValid(token: String?): Boolean {
+            if (token.isNullOrBlank()) return false
+            return trustedMap.values.any { NetUtils.safeEqual(token, it.token) }
+        }
+
         override fun onPairedDevice(
             id: String,
             name: String,
@@ -109,6 +127,19 @@ class ArcDropController(
 
         override fun downloadDir(): File = downloadFolder
         override fun inboxItems(): List<InboxItem> = _state.value.inbox
+
+        override fun openDownloadStream(id: String): Pair<InboxItem, java.io.InputStream>? {
+            val item = _state.value.inbox.firstOrNull { it.id == id } ?: return null
+            val sharedUri = sharedUrisById[id]
+            if (sharedUri != null) {
+                val stream = runCatching { appContext.contentResolver.openInputStream(sharedUri) }.getOrNull()
+                    ?: return null
+                return item to stream
+            }
+            val file = File(item.path)
+            if (!file.exists()) return null
+            return item to java.io.FileInputStream(file)
+        }
 
         override fun onSessionCreated(session: IncomingSession, autoAccepted: Boolean) {
             if (!autoAccepted) {
@@ -278,6 +309,138 @@ class ArcDropController(
     fun setThemeMode(mode: AppThemeMode) {
         prefs.edit().putString("theme_mode", mode.wire).apply()
         _state.update { it.copy(themeMode = mode) }
+    }
+
+    fun setDownloadDir(usePublicDownloads: Boolean) {
+        val target = if (usePublicDownloads) {
+            val pub = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ArcDrop")
+            val ok = runCatching { pub.mkdirs(); pub.exists() && pub.canWrite() }.getOrDefault(false)
+            if (ok) pub else {
+                toast("Public Downloads not writable on this Android version — keeping App folder", isError = true)
+                appDownloadFolder
+            }
+        } else {
+            appDownloadFolder
+        }
+        downloadFolder = target
+        prefs.edit().putString("download_dir", target.absolutePath).apply()
+        _state.update { it.copy(downloadDir = target.absolutePath) }
+        toast("Download folder: ${target.absolutePath}")
+    }
+
+    fun addSharedFilesFromDevice(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            var added = 0
+            val newItems = mutableListOf<InboxItem>()
+            val now = System.currentTimeMillis()
+            for (uri in uris) {
+                val info = client.describeUri(uri)
+                // Copy into local ArcDrop folder so Mobile/Desktop can download reliably even after restart
+                val target = NetUtils.resolveUniqueFile(downloadFolder, info.name)
+                val copied = runCatching {
+                    appContext.contentResolver.openInputStream(uri)?.use { ins ->
+                        java.io.BufferedOutputStream(java.io.FileOutputStream(target), 512 * 1024).use { out ->
+                            ins.copyTo(out, 256 * 1024)
+                        }
+                    } ?: return@runCatching false
+                    true
+                }.getOrDefault(false)
+                val id = UUID.randomUUID().toString()
+                if (copied) {
+                    newItems.add(
+                        InboxItem(
+                            id = id,
+                            name = target.name,
+                            size = target.length(),
+                            mime = info.mime,
+                            sha256 = "",
+                            path = target.absolutePath,
+                            fromName = "Shared from ${_state.value.deviceName}",
+                            fromType = deviceType.wire,
+                            receivedAt = now
+                        )
+                    )
+                    added++
+                } else {
+                    sharedUrisById[id] = uri
+                    newItems.add(
+                        InboxItem(
+                            id = id,
+                            name = info.name,
+                            size = info.size,
+                            mime = info.mime,
+                            sha256 = "",
+                            path = uri.toString(),
+                            fromName = "Shared from ${_state.value.deviceName}",
+                            fromType = deviceType.wire,
+                            receivedAt = now
+                        )
+                    )
+                    added++
+                }
+            }
+            if (newItems.isNotEmpty()) {
+                _state.update { s ->
+                    val merged = (newItems + s.inbox).take(200)
+                    saveList("inbox_json", merged)
+                    s.copy(inbox = merged)
+                }
+                toast("Added $added file(s) ready to receive on Mobile/PC")
+            }
+        }
+    }
+
+    fun fetchPeerFiles(peer: PeerDevice, onDone: (Result<List<RemoteFileItem>>) -> Unit) {
+        scope.launch {
+            val res = runCatching {
+                client.listPeerFiles(peer, trustedMap[peer.id]?.token)
+            }
+            withContext(Dispatchers.Main) { onDone(res) }
+        }
+    }
+
+    fun receiveFilesFromPeer(peer: PeerDevice, items: List<RemoteFileItem>, onDone: (Result<Int>) -> Unit = {}) {
+        if (items.isEmpty()) return
+        scope.launch {
+            val res = runCatching {
+                val token = trustedMap[peer.id]?.token
+                toast("Receiving ${items.size} file(s) from ${peer.name}…")
+                var count = 0
+                for (rf in items) {
+                    val saved = client.downloadPeerFile(peer, rf, downloadFolder, token) { prog ->
+                        transfersMap[prog.id] = prog
+                        publishTransfers()
+                    }
+                    _state.update { s ->
+                        val newInbox = (listOf(saved) + s.inbox).take(200)
+                        val newHistory = (listOf(
+                            HistoryEntry(
+                                id = saved.id,
+                                direction = "receive",
+                                fileName = saved.name,
+                                size = saved.size,
+                                peerName = peer.name,
+                                peerType = peer.type.wire,
+                                sha256 = saved.sha256,
+                                status = "completed",
+                                timestamp = saved.receivedAt
+                            )
+                        ) + s.history).take(120)
+                        saveList("inbox_json", newInbox)
+                        saveList("history_json", newHistory)
+                        s.copy(inbox = newInbox, history = newHistory)
+                    }
+                    count++
+                }
+                toast("Received $count file(s) from ${peer.name}")
+                count
+            }
+            if (res.isFailure) {
+                toast(res.exceptionOrNull()?.message ?: "Receive failed", isError = true)
+            }
+            withContext(Dispatchers.Main) { onDone(res) }
+        }
     }
 
     fun rotatePin() {

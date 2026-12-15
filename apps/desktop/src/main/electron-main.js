@@ -139,6 +139,12 @@ function registerIpc() {
   ipcMain.handle('arcdrop:send-files', async (_e, { peerId, filePaths, pin }) => {
     return engine.sendFiles(peerId, filePaths, { pin });
   });
+  ipcMain.handle('arcdrop:list-peer-files', async (_e, peerId) => {
+    return engine.listPeerFiles(peerId);
+  });
+  ipcMain.handle('arcdrop:receive-peer-files', async (_e, { peerId, items }) => {
+    return engine.receiveFilesFromPeer(peerId, items);
+  });
   ipcMain.handle('arcdrop:send-clipboard', async (_e, { peerId, text }) => {
     return engine.sendClipboard(peerId, text);
   });

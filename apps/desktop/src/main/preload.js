@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld('arcdrop', {
   pickFiles: () => ipcRenderer.invoke('arcdrop:pick-files'),
   pickFolder: () => ipcRenderer.invoke('arcdrop:pick-folder'),
   sendFiles: (payload) => ipcRenderer.invoke('arcdrop:send-files', payload),
+  listPeerFiles: (peerId) => ipcRenderer.invoke('arcdrop:list-peer-files', peerId),
+  receivePeerFiles: (payload) => ipcRenderer.invoke('arcdrop:receive-peer-files', payload),
   sendClipboard: (payload) => ipcRenderer.invoke('arcdrop:send-clipboard', payload),
   pair: (payload) => ipcRenderer.invoke('arcdrop:pair', payload),
   probe: (payload) => ipcRenderer.invoke('arcdrop:probe', payload),

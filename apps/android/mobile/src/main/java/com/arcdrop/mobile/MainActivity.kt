@@ -77,6 +77,7 @@ import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.DeviceType
 import com.arcdrop.core.model.InboxItem
 import com.arcdrop.core.model.PeerDevice
+import com.arcdrop.core.model.RemoteFileItem
 import com.arcdrop.core.model.TransferProgress
 import com.arcdrop.core.net.NetUtils
 import com.arcdrop.core.ui.ArcColors
@@ -174,6 +175,25 @@ private fun ArcDropMobileApp(
     var tab by remember { mutableIntStateOf(if (autoScanTrigger > 0) 1 else 0) }
     var forceOpenScanner by remember { mutableIntStateOf(autoScanTrigger) }
     val snackbar = remember { SnackbarHostState() }
+    var receivePeer by remember { mutableStateOf<PeerDevice?>(null) }
+    var receiveFiles by remember { mutableStateOf<List<RemoteFileItem>>(emptyList()) }
+    var receiveLoading by remember { mutableStateOf(false) }
+    var receiveError by remember { mutableStateOf<String?>(null) }
+
+    fun loadFromTv(peer: PeerDevice) {
+        receivePeer = peer
+        receiveLoading = true
+        receiveError = null
+        controller.fetchPeerFiles(peer) { res ->
+            receiveLoading = false
+            res.onSuccess { list ->
+                receiveFiles = list
+            }.onFailure { err ->
+                receiveFiles = emptyList()
+                receiveError = err.message ?: "Could not load TV files"
+            }
+        }
+    }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) stagedUris.addAll(uris)
@@ -241,7 +261,8 @@ private fun ArcDropMobileApp(
                         onOpenScan = {
                             forceOpenScanner += 1
                             tab = 1
-                        }
+                        },
+                        onReceiveFromPeer = { peer -> loadFromTv(peer) }
                     )
                     1 -> PairTab(
                         state = state,
@@ -291,6 +312,86 @@ private fun ArcDropMobileApp(
                     colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = ArcColors.Bg)
                 ) {
                     Text("Accept", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // Receive from TV modal
+    receivePeer?.let { tv ->
+        AlertDialog(
+            onDismissRequest = { receivePeer = null },
+            containerColor = ArcColors.SurfaceElevated,
+            title = {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Receive from ${tv.name}", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { loadFromTv(tv) }) {
+                        Icon(ArcIcons.Refresh, contentDescription = "Refresh", tint = ArcColors.Cyan)
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when {
+                        receiveLoading -> Text("Loading files from TV…", color = ArcColors.TextMuted, fontSize = 13.sp)
+                        receiveError != null -> Text(receiveError ?: "Error", color = ArcColors.Danger, fontSize = 13.sp)
+                        receiveFiles.isEmpty() -> Text(
+                            "No files ready on ${tv.name} yet. Open ArcDrop TV → Inbox → Add Files to Share.",
+                            color = ArcColors.TextMuted,
+                            fontSize = 13.sp
+                        )
+                        else -> {
+                            LazyColumn(modifier = Modifier.height(220.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(receiveFiles, key = { it.id }) { rf ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(ArcColors.Surface)
+                                            .border(1.dp, ArcColors.Border, RoundedCornerShape(12.dp))
+                                            .padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(rf.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(NetUtils.formatBytes(rf.size), color = ArcColors.TextMuted, fontSize = 11.sp)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                receivePeer = null
+                                                tab = 0
+                                                controller.receiveFilesFromPeer(tv, listOf(rf))
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
+                                        ) {
+                                            Text("Get", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { receivePeer = null }) {
+                    Text("Close", color = ArcColors.TextMuted)
+                }
+            },
+            confirmButton = {
+                if (!receiveLoading && receiveFiles.isNotEmpty()) {
+                    Button(
+                        onClick = {
+                            val list = receiveFiles
+                            receivePeer = null
+                            tab = 0
+                            controller.receiveFilesFromPeer(tv, list)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
+                    ) {
+                        Text("Receive All (${receiveFiles.size})", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         )
@@ -386,7 +487,8 @@ private fun SendTab(
     onClearStaged: () -> Unit,
     onClearTransfers: () -> Unit,
     onSendToPeer: (PeerDevice) -> Unit,
-    onOpenScan: () -> Unit
+    onOpenScan: () -> Unit,
+    onReceiveFromPeer: (PeerDevice) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -516,7 +618,8 @@ private fun SendTab(
                 PeerRowCard(
                     peer = peer,
                     stagedCount = stagedCount,
-                    onSend = { onSendToPeer(peer) }
+                    onSend = { onSendToPeer(peer) },
+                    onReceive = { onReceiveFromPeer(peer) }
                 )
             }
         }
@@ -609,7 +712,8 @@ private fun TransferSpeedCard(t: TransferProgress) {
 private fun PeerRowCard(
     peer: PeerDevice,
     stagedCount: Int,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    onReceive: () -> Unit
 ) {
     val icon: ImageVector = when (peer.type) {
         DeviceType.TV -> ArcIcons.Tv
@@ -645,22 +749,32 @@ private fun PeerRowCard(
                 Text("${peer.type.wire.uppercase()} • ${peer.host}:${peer.port}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
             }
         }
-        Button(
-            onClick = onSend,
-            modifier = Modifier.fillMaxWidth().height(46.dp),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
-        ) {
-            Icon(ArcIcons.Send, contentDescription = null, modifier = Modifier.size(17.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(
-                when {
-                    stagedCount == 1 -> "Send File"
-                    stagedCount > 1 -> "Send $stagedCount Files"
-                    else -> "Send File"
-                },
-                fontWeight = FontWeight.Bold
-            )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = onSend,
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
+            ) {
+                Icon(ArcIcons.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (stagedCount > 1) "Send ($stagedCount)" else "Send File",
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+            if (peer.type == DeviceType.TV) {
+                OutlinedButton(
+                    onClick = onReceive,
+                    modifier = Modifier.weight(1f).height(46.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(ArcIcons.Download, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Receive", color = ArcColors.Cyan, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+            }
         }
     }
 }
@@ -1046,6 +1160,41 @@ private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
                         Text("Fingerprint: ${state.fingerprint}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
                     }
                     OutlinedButton(onClick = { controller.rotatePin() }) { Text("Rotate") }
+                }
+            }
+        }
+        item {
+            val isPublic = state.downloadDir.contains("/Download/ArcDrop") && !state.downloadDir.contains("/Android/data/")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(ArcColors.Surface)
+                    .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Download Folder", color = ArcColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(state.downloadDir, color = ArcColors.TextPrimary, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { controller.setDownloadDir(false) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (!isPublic) ArcColors.Cyan else ArcColors.SurfaceElevated,
+                            contentColor = if (!isPublic) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else ArcColors.TextPrimary
+                        )
+                    ) { Text("App Folder", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    Button(
+                        onClick = { controller.setDownloadDir(true) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isPublic) ArcColors.Cyan else ArcColors.SurfaceElevated,
+                            contentColor = if (isPublic) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else ArcColors.TextPrimary
+                        )
+                    ) { Text("Public Downloads", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }
