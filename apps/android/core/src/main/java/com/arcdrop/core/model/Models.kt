@@ -94,7 +94,7 @@ data class TransferProgress(
     val transferredBytes: Long,
     val speedBps: Long,
     val progress: Float,
-    val status: String, // active, completed, failed, cancelled
+    val status: String, // queued, active, completed, failed, cancelled
     val error: String? = null,
     val retryAvailable: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis()
@@ -121,6 +121,7 @@ data class HistoryEntry(
     val peerType: String,
     val path: String = "",
     val mime: String = "*/*",
+    val thumbPath: String? = null,
     val sha256: String,
     val status: String,
     val timestamp: Long

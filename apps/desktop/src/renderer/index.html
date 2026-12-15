@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; img-src 'self' data: http:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; img-src 'self' data: http: file:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http:;" />
   <title>ArcDrop</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -317,7 +317,7 @@
 
   <!-- Receive from TV Modal -->
   <div class="modal-backdrop hidden" id="receiveModal">
-    <div class="modal-card narrow">
+    <div class="modal-card" style="max-height:85vh;display:flex;flex-direction:column">
       <div class="modal-head">
         <h2 id="receiveModalTitle">Receive from TV</h2>
         <div style="display:flex;gap:6px">
@@ -325,7 +325,14 @@
           <button class="icon-btn" id="btnCloseReceiveModal">×</button>
         </div>
       </div>
-      <div class="incoming-files" id="receiveFilesList"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px" id="receiveFilters">
+        <button class="btn-secondary" data-rfilter="All">All</button>
+        <button class="btn-ghost" data-rfilter="Images">Images</button>
+        <button class="btn-ghost" data-rfilter="Videos">Videos</button>
+        <button class="btn-ghost" data-rfilter="PDF">PDF</button>
+        <button class="btn-ghost" data-rfilter="Other">Other</button>
+      </div>
+      <div class="incoming-files" id="receiveFilesList" style="flex:1;max-height:56vh"></div>
       <div class="modal-actions">
         <button class="btn-secondary" id="btnCancelReceive">Close</button>
         <button class="btn-primary hidden" id="btnReceiveAll">Receive All</button>

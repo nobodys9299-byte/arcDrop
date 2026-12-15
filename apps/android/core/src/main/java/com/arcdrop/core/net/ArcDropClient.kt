@@ -186,19 +186,15 @@ class ArcDropClient(private val context: Context) {
         }
     }
 
-    /**
-     * Requests a session and uploads every file independently so cancelling/failing one file
-     * marks that item with retry support without breaking the rest of the batch.
-     */
-    suspend fun sendFiles(
+    data class SendSessionHandle(val sessionId: String, val uploadToken: String)
+
+    suspend fun openSendSession(
         peer: PeerDevice,
         self: DeviceInfo,
         files: List<OutgoingFile>,
         token: String?,
-        pin: String? = null,
-        onTransferRegistered: (String, OutgoingFile) -> Unit = { _, _ -> },
-        onProgress: (TransferProgress) -> Unit
-    ): List<SendSingleResult> = withContext(Dispatchers.IO) {
+        pin: String? = null
+    ): SendSessionHandle = withContext(Dispatchers.IO) {
         val sessionId = UUID.randomUUID().toString()
         val reqPayload = gson.toJson(
             mapOf(
@@ -247,15 +243,138 @@ class ArcDropClient(private val context: Context) {
                     ?: if (status == "pending") "Request timed out" else "Transfer declined"
             )
         }
+        SendSessionHandle(sessionId, uploadToken!!)
+    }
 
-        val results = mutableListOf<SendSingleResult>()
-        for (f in files) {
-            val tid = "out-$sessionId-${f.id}"
-            onTransferRegistered(tid, f)
-            val cancelFlag = AtomicBoolean(false)
-            val startNano = System.nanoTime()
-            var totalSent = 0L
+    suspend fun uploadSingleFile(
+        peer: PeerDevice,
+        session: SendSessionHandle,
+        file: OutgoingFile,
+        transferId: String = "out-${session.sessionId}-${file.id}",
+        onProgress: (TransferProgress) -> Unit
+    ): SendSingleResult = withContext(Dispatchers.IO) {
+        val f = file
+        val tid = transferId
+        val cancelFlag = AtomicBoolean(false)
+        val startNano = System.nanoTime()
+        var totalSent = 0L
 
+        onProgress(
+            TransferProgress(
+                id = tid,
+                direction = "send",
+                peerName = peer.name,
+                peerType = peer.type,
+                fileName = f.name,
+                totalBytes = f.size,
+                transferredBytes = 0,
+                speedBps = 0,
+                progress = 0f,
+                status = "active"
+            )
+        )
+
+        val qs = "sessionId=${enc(session.sessionId)}&fileId=${enc(f.id)}&name=${enc(f.name)}&size=${f.size}&mime=${enc(f.mime)}&token=${enc(session.uploadToken)}"
+        val body = object : RequestBody() {
+            override fun contentType() = f.mime.toMediaType()
+            override fun contentLength() = if (f.size > 0L) f.size else -1L
+            override fun writeTo(sink: BufferedSink) {
+                val rawStream = when {
+                    f.file != null -> FileInputStream(f.file)
+                    f.uri != null -> context.contentResolver.openInputStream(f.uri)
+                    else -> null
+                } ?: throw IllegalStateException("Cannot open ${f.name}")
+
+                BufferedInputStream(rawStream, 512 * 1024).use { ins ->
+                    val buf = ByteArray(256 * 1024)
+                    var sent = 0L
+                    var lastEmitMs = 0L
+                    while (true) {
+                        if (cancelFlag.get()) throw IOException("Cancelled by user")
+                        val r = ins.read(buf)
+                        if (r <= 0) break
+                        sink.write(buf, 0, r)
+                        sent += r
+                        totalSent = sent
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastEmitMs >= 100L) {
+                            val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.05)
+                            onProgress(
+                                TransferProgress(
+                                    id = tid,
+                                    direction = "send",
+                                    peerName = peer.name,
+                                    peerType = peer.type,
+                                    fileName = f.name,
+                                    totalBytes = f.size,
+                                    transferredBytes = sent,
+                                    speedBps = (sent / elapsedSec).toLong(),
+                                    progress = if (f.size > 0) (sent.toFloat() / f.size).coerceIn(0f, 0.99f) else 0.5f,
+                                    status = "active",
+                                    updatedAt = nowMs
+                                )
+                            )
+                            lastEmitMs = nowMs
+                        }
+                    }
+                    sink.flush()
+                }
+            }
+        }
+
+        val uploadReq = Request.Builder()
+            .url("http://${peer.host}:${peer.port}/api/v1/upload?$qs")
+            .header("X-ArcDrop-Token", session.uploadToken)
+            .post(body)
+            .build()
+
+        val call = http.newCall(uploadReq)
+        activeCalls[tid] = call to cancelFlag
+        try {
+            call.execute().use { res ->
+                val obj = gson.fromJson(res.body?.string().orEmpty(), JsonObject::class.java)
+                if (!res.isSuccessful || obj.get("ok")?.asBoolean != true) {
+                    val err = obj.get("error")?.asString ?: "HTTP ${res.code}"
+                    onProgress(
+                        TransferProgress(
+                            id = tid,
+                            direction = "send",
+                            peerName = peer.name,
+                            peerType = peer.type,
+                            fileName = f.name,
+                            totalBytes = f.size,
+                            transferredBytes = totalSent,
+                            speedBps = 0,
+                            progress = if (f.size > 0) (totalSent.toFloat() / f.size).coerceIn(0f, 0.99f) else 0f,
+                            status = "failed",
+                            error = err,
+                            retryAvailable = true
+                        )
+                    )
+                    SendSingleResult(tid, f, ok = false, error = err)
+                } else {
+                    val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.02)
+                    val finalSize = if (f.size > 0L) f.size else totalSent
+                    val sha = obj.get("sha256")?.asString.orEmpty()
+                    onProgress(
+                        TransferProgress(
+                            id = tid,
+                            direction = "send",
+                            peerName = peer.name,
+                            peerType = peer.type,
+                            fileName = f.name,
+                            totalBytes = finalSize,
+                            transferredBytes = finalSize,
+                            speedBps = (finalSize / elapsedSec).toLong(),
+                            progress = 1f,
+                            status = "completed"
+                        )
+                    )
+                    SendSingleResult(tid, f, sha256 = sha, ok = true)
+                }
+            }
+        } catch (e: Exception) {
+            val cancelled = cancelFlag.get() || call.isCanceled()
             onProgress(
                 TransferProgress(
                     id = tid,
@@ -264,136 +383,21 @@ class ArcDropClient(private val context: Context) {
                     peerType = peer.type,
                     fileName = f.name,
                     totalBytes = f.size,
-                    transferredBytes = 0,
+                    transferredBytes = totalSent,
                     speedBps = 0,
-                    progress = 0f,
-                    status = "active"
+                    progress = if (f.size > 0) (totalSent.toFloat() / f.size).coerceIn(0f, 0.99f) else 0f,
+                    status = if (cancelled) "cancelled" else "failed",
+                    error = if (cancelled) "Cancelled" else (e.message ?: "Transfer interrupted"),
+                    retryAvailable = true
                 )
             )
-
-            val qs = "sessionId=${enc(sessionId)}&fileId=${enc(f.id)}&name=${enc(f.name)}&size=${f.size}&mime=${enc(f.mime)}&token=${enc(uploadToken!!)}"
-            val body = object : RequestBody() {
-                override fun contentType() = f.mime.toMediaType()
-                override fun contentLength() = if (f.size > 0L) f.size else -1L
-                override fun writeTo(sink: BufferedSink) {
-                    val rawStream = when {
-                        f.file != null -> FileInputStream(f.file)
-                        f.uri != null -> context.contentResolver.openInputStream(f.uri)
-                        else -> null
-                    } ?: throw IllegalStateException("Cannot open ${f.name}")
-
-                    BufferedInputStream(rawStream, 512 * 1024).use { ins ->
-                        val buf = ByteArray(256 * 1024)
-                        var sent = 0L
-                        var lastEmitMs = 0L
-                        while (true) {
-                            if (cancelFlag.get()) throw IOException("Cancelled by user")
-                            val r = ins.read(buf)
-                            if (r <= 0) break
-                            sink.write(buf, 0, r)
-                            sent += r
-                            totalSent = sent
-                            val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastEmitMs >= 100L) {
-                                val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                onProgress(
-                                    TransferProgress(
-                                        id = tid,
-                                        direction = "send",
-                                        peerName = peer.name,
-                                        peerType = peer.type,
-                                        fileName = f.name,
-                                        totalBytes = f.size,
-                                        transferredBytes = sent,
-                                        speedBps = (sent / elapsedSec).toLong(),
-                                        progress = if (f.size > 0) (sent.toFloat() / f.size).coerceIn(0f, 0.99f) else 0.5f,
-                                        status = "active",
-                                        updatedAt = nowMs
-                                    )
-                                )
-                                lastEmitMs = nowMs
-                            }
-                        }
-                        sink.flush()
-                    }
-                }
-            }
-
-            val uploadReq = Request.Builder()
-                .url("http://${peer.host}:${peer.port}/api/v1/upload?$qs")
-                .header("X-ArcDrop-Token", uploadToken!!)
-                .post(body)
-                .build()
-
-            val call = http.newCall(uploadReq)
-            activeCalls[tid] = call to cancelFlag
-            try {
-                call.execute().use { res ->
-                    val obj = gson.fromJson(res.body?.string().orEmpty(), JsonObject::class.java)
-                    if (!res.isSuccessful || obj.get("ok")?.asBoolean != true) {
-                        val err = obj.get("error")?.asString ?: "HTTP ${res.code}"
-                        onProgress(
-                            TransferProgress(
-                                id = tid,
-                                direction = "send",
-                                peerName = peer.name,
-                                peerType = peer.type,
-                                fileName = f.name,
-                                totalBytes = f.size,
-                                transferredBytes = totalSent,
-                                speedBps = 0,
-                                progress = if (f.size > 0) (totalSent.toFloat() / f.size).coerceIn(0f, 0.99f) else 0f,
-                                status = "failed",
-                                error = err,
-                                retryAvailable = true
-                            )
-                        )
-                        results.add(SendSingleResult(tid, f, ok = false, error = err))
-                    } else {
-                        val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.02)
-                        val finalSize = if (f.size > 0L) f.size else totalSent
-                        val sha = obj.get("sha256")?.asString.orEmpty()
-                        onProgress(
-                            TransferProgress(
-                                id = tid,
-                                direction = "send",
-                                peerName = peer.name,
-                                peerType = peer.type,
-                                fileName = f.name,
-                                totalBytes = finalSize,
-                                transferredBytes = finalSize,
-                                speedBps = (finalSize / elapsedSec).toLong(),
-                                progress = 1f,
-                                status = "completed"
-                            )
-                        )
-                        results.add(SendSingleResult(tid, f, sha256 = sha, ok = true))
-                    }
-                }
-            } catch (e: Exception) {
-                val cancelled = cancelFlag.get() || call.isCanceled()
-                onProgress(
-                    TransferProgress(
-                        id = tid,
-                        direction = "send",
-                        peerName = peer.name,
-                        peerType = peer.type,
-                        fileName = f.name,
-                        totalBytes = f.size,
-                        transferredBytes = totalSent,
-                        speedBps = 0,
-                        progress = if (f.size > 0) (totalSent.toFloat() / f.size).coerceIn(0f, 0.99f) else 0f,
-                        status = if (cancelled) "cancelled" else "failed",
-                        error = if (cancelled) "Cancelled" else (e.message ?: "Transfer interrupted"),
-                        retryAvailable = true
-                    )
-                )
-                results.add(SendSingleResult(tid, f, ok = false, cancelled = cancelled, error = e.message))
-            } finally {
-                activeCalls.remove(tid)
-            }
+            SendSingleResult(tid, f, ok = false, cancelled = cancelled, error = e.message)
+        } finally {
+            activeCalls.remove(tid)
         }
+    }
 
+    suspend fun completeSendSession(peer: PeerDevice, sessionId: String) = withContext(Dispatchers.IO) {
         runCatching {
             val doneReq = Request.Builder()
                 .url("http://${peer.host}:${peer.port}/api/v1/session/${enc(sessionId)}/complete")
@@ -401,6 +405,29 @@ class ArcDropClient(private val context: Context) {
                 .build()
             http.newCall(doneReq).execute().close()
         }
+    }
+
+    /**
+     * Requests a session and uploads every file independently so cancelling/failing one file
+     * marks that item with retry support without breaking the rest of the batch.
+     */
+    suspend fun sendFiles(
+        peer: PeerDevice,
+        self: DeviceInfo,
+        files: List<OutgoingFile>,
+        token: String?,
+        pin: String? = null,
+        onTransferRegistered: (String, OutgoingFile) -> Unit = { _, _ -> },
+        onProgress: (TransferProgress) -> Unit
+    ): List<SendSingleResult> = withContext(Dispatchers.IO) {
+        val session = openSendSession(peer, self, files, token, pin)
+        val results = mutableListOf<SendSingleResult>()
+        for (f in files) {
+            val tid = "out-${session.sessionId}-${f.id}"
+            onTransferRegistered(tid, f)
+            results.add(uploadSingleFile(peer, session, f, tid, onProgress))
+        }
+        completeSendSession(peer, session.sessionId)
         results
     }
 
@@ -455,9 +482,10 @@ class ArcDropClient(private val context: Context) {
         customTreeUri: Uri?,
         token: String?,
         onTransferRegistered: (String) -> Unit = {},
+        transferId: String = "pull-${UUID.randomUUID()}",
         onProgress: (TransferProgress) -> Unit
     ): InboxItem = withContext(Dispatchers.IO) {
-        val tid = "pull-${UUID.randomUUID()}"
+        val tid = transferId
         onTransferRegistered(tid)
         val cancelFlag = AtomicBoolean(false)
         val startNano = System.nanoTime()

@@ -70,9 +70,25 @@ let stagedPaths = [];
 let activeIncomingId = null;
 let activeReceivePeerId = null;
 let activeReceiveItems = [];
+let receiveFilter = 'All';
 let activeTextPeerId = null;
 let showAllTransfers = false;
 let historyFilter = 'all';
+
+function fileCategoryOf(name, mime = '') {
+  const ext = String(name || '').split('.').pop().toLowerCase();
+  if (/^image\//i.test(mime) || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'bmp'].includes(ext)) return 'Images';
+  if (/^video\//i.test(mime) || ['mp4', 'mkv', 'mov', 'avi', 'webm', '3gp'].includes(ext)) return 'Videos';
+  if (ext === 'pdf' || /^application\/pdf$/i.test(mime)) return 'PDF';
+  return 'Other';
+}
+
+function localPathToFileUrl(filePath) {
+  if (!filePath) return '';
+  let norm = String(filePath).replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\//.test(norm)) norm = '/' + norm;
+  return 'file://' + encodeURI(norm).replace(/#/g, '%23').replace(/\?/g, '%3F');
+}
 
 function cleanError(msg) {
   return String(msg || 'Something went wrong').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
@@ -311,14 +327,19 @@ function render(snapshot) {
   } else {
     panel.classList.remove('hidden');
     const activeCount = transfers.filter((t) => t.status === 'active').length;
+    const queuedCount = transfers.filter((t) => t.status === 'queued').length;
     const failedCount = transfers.filter((t) => (t.status === 'failed' || t.status === 'cancelled') && t.retryAvailable).length;
     const doneCount = transfers.filter((t) => t.status === 'completed').length;
-    $('transfersHeading').textContent = `Transfers & Speed (${transfers.length})`;
+    $('transfersHeading').textContent = queuedCount > 0
+      ? `Transfers & Speed (${transfers.length}) • ${queuedCount} queued`
+      : `Transfers & Speed (${transfers.length})`;
     const headerBtns = [];
-    if (activeCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnCancelAllTx" style="color:var(--danger)">Cancel All</button>`);
+    if (transfers.length > 5) headerBtns.push(`<button class="btn-secondary" id="btnViewAllHeaderTx" style="color:var(--cyan)">${showAllTransfers ? 'Show Less' : `View All (${transfers.length})`}</button>`);
+    if (activeCount > 0 || queuedCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnCancelAllTx" style="color:var(--danger)">Cancel All</button>`);
     if (failedCount > 0) headerBtns.push(`<button class="btn-secondary" id="btnRetryAllTx">Resend All (${failedCount})</button>`);
     if (doneCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnClearDoneTx">Clear Done</button>`);
     $('transfersHeaderActions').innerHTML = headerBtns.join('');
+    document.getElementById('btnViewAllHeaderTx')?.addEventListener('click', () => { showAllTransfers = !showAllTransfers; render(state); });
     document.getElementById('btnCancelAllTx')?.addEventListener('click', () => api.cancelAllTransfers());
     document.getElementById('btnRetryAllTx')?.addEventListener('click', () => api.retryAllFailed().catch((e) => showToast(cleanError(e.message), 'error')));
     document.getElementById('btnClearDoneTx')?.addEventListener('click', () => api.clearCompletedTransfers());
@@ -332,8 +353,8 @@ function render(snapshot) {
       const cls = t.status === 'completed' ? 'done' : (t.status === 'failed' || t.status === 'cancelled') ? 'failed' : '';
       const label = t.direction === 'send' ? `To ${t.peerName}` : `From ${t.peerName}`;
       const bytesText = t.totalBytes > 0 ? `${formatBytes(t.transferredBytes || 0)} / ${formatBytes(t.totalBytes)}` : formatBytes(t.transferredBytes || 0);
-      const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'cancelled' ? 'Cancelled' : t.status === 'failed' ? 'Failed' : speedText;
-      const actionBtn = t.status === 'active'
+      const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'queued' ? 'Queued' : t.status === 'cancelled' ? 'Cancelled' : t.status === 'failed' ? 'Failed' : speedText;
+      const actionBtn = (t.status === 'active' || t.status === 'queued')
         ? `<button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;color:var(--danger)" data-cancel-tx="${escapeHtml(t.id)}">Cancel</button>`
         : ((t.status === 'failed' || t.status === 'cancelled') && t.retryAvailable
           ? `<button class="btn-secondary" style="padding:4px 10px;font-size:11.5px;color:var(--cyan)" data-retry-tx="${escapeHtml(t.id)}">${t.direction === 'send' ? 'Resend' : 'Retry'}</button>`
@@ -400,9 +421,12 @@ function render(snapshot) {
   const filteredHistory = history.filter((h) => historyFilter === 'all' ? true : h.direction === historyFilter);
   $('historyList').innerHTML = filteredHistory.length === 0
     ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent, received, and stopped files appear here with Open and Folder buttons.</p></div>`
-    : filteredHistory.map((h) => `
+    : filteredHistory.map((h) => {
+      const isImg = fileCategoryOf(h.fileName, h.mime || '') === 'Images';
+      const thumbUrl = (api.isElectron && isImg && h.path) ? localPathToFileUrl(h.path) : '';
+      return `
       <div class="list-row">
-        ${fileThumbHtml(h.fileName, h.mime || '')}
+        ${fileThumbHtml(h.fileName, h.mime || '', thumbUrl)}
         <span class="dir-badge ${h.direction === 'send' ? 'out' : 'in'}">${h.direction === 'send' ? 'SENT' : 'RECV'}</span>
         <div class="list-main">
           <div class="list-title">${escapeHtml(h.fileName)}</div>
@@ -413,10 +437,24 @@ function render(snapshot) {
           <button class="btn-ghost" style="color:var(--danger)" data-del-hist="${escapeHtml(h.id)}">×</button>
         </div>
       </div>
-    `).join('');
+    `;
+    }).join('');
   $('historyList').querySelectorAll('[data-open-file]').forEach((b) => b.addEventListener('click', () => api.openFile(b.getAttribute('data-open-file'))));
   $('historyList').querySelectorAll('[data-reveal-file]').forEach((b) => b.addEventListener('click', () => api.revealFile(b.getAttribute('data-reveal-file'))));
   $('historyList').querySelectorAll('[data-del-hist]').forEach((b) => b.addEventListener('click', () => api.deleteHistoryItem(b.getAttribute('data-del-hist'))));
+  $('historyList').querySelectorAll('img').forEach((img) => {
+    img.addEventListener('error', () => {
+      const box = img.parentElement;
+      if (!box) return;
+      box.style.display = 'flex';
+      box.style.alignItems = 'center';
+      box.style.justifyContent = 'center';
+      box.style.fontSize = '10.5px';
+      box.style.fontWeight = '800';
+      box.style.color = '#06B6D4';
+      box.textContent = 'IMG';
+    });
+  });
 
   // Pending incoming prompt
   if (pendingRequests.length > 0) {
@@ -490,9 +528,64 @@ document.querySelectorAll('[data-hfilter]').forEach((btn) => {
     if (state) render(state);
   });
 });
+function renderReceiveModalList() {
+  const peer = state?.peers?.find((p) => p.id === activeReceivePeerId);
+  if (!peer) return;
+  const counts = { All: activeReceiveItems.length, Images: 0, Videos: 0, PDF: 0, Other: 0 };
+  for (const it of activeReceiveItems) counts[fileCategoryOf(it.name, it.mime || '')] += 1;
+  document.querySelectorAll('[data-rfilter]').forEach((btn) => {
+    const cat = btn.getAttribute('data-rfilter');
+    btn.className = cat === receiveFilter ? 'btn-secondary' : 'btn-ghost';
+    btn.textContent = `${cat} (${counts[cat] || 0})`;
+  });
+  const filtered = receiveFilter === 'All'
+    ? activeReceiveItems
+    : activeReceiveItems.filter((it) => fileCategoryOf(it.name, it.mime || '') === receiveFilter);
+  if (filtered.length === 0) {
+    $('btnReceiveAll').classList.add('hidden');
+    $('receiveFilesList').innerHTML = `<div class="setting-desc">No ${escapeHtml(receiveFilter)} files found on ${escapeHtml(peer.name)}.</div>`;
+    return;
+  }
+  $('btnReceiveAll').classList.remove('hidden');
+  $('btnReceiveAll').textContent = receiveFilter === 'All' ? `Receive All (${filtered.length})` : `Receive ${receiveFilter} (${filtered.length})`;
+  $('receiveFilesList').innerHTML = filtered.map((f) => {
+    const origIdx = activeReceiveItems.indexOf(f);
+    return `
+      <div class="incoming-file-row" style="align-items:center;gap:10px">
+        ${fileThumbHtml(f.name, f.mime || '', f.thumbUrl || '')}
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.name)}</div>
+          <div style="color:var(--text-muted);font-size:11.5px">${formatBytes(f.size)}</div>
+        </div>
+        <button class="btn-primary" style="padding:6px 12px;font-size:12px" data-pull-idx="${origIdx}">Get</button>
+      </div>
+    `;
+  }).join('');
+  $('receiveFilesList').querySelectorAll('[data-pull-idx]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const item = activeReceiveItems[Number(b.getAttribute('data-pull-idx'))];
+      if (!item) return;
+      $('receiveModal').classList.add('hidden');
+      try {
+        await api.receivePeerFiles({ peerId: peer.id, items: [item] });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+}
+
+document.querySelectorAll('[data-rfilter]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    receiveFilter = btn.getAttribute('data-rfilter');
+    renderReceiveModalList();
+  });
+});
+
 async function openReceiveModal(peer) {
   activeReceivePeerId = peer.id;
   activeReceiveItems = [];
+  receiveFilter = 'All';
   $('receiveModalTitle').textContent = `Receive from ${peer.name}`;
   $('receiveFilesList').innerHTML = `<div class="setting-desc">Loading files from ${escapeHtml(peer.name)}…</div>`;
   $('btnReceiveAll').classList.add('hidden');
@@ -501,33 +594,10 @@ async function openReceiveModal(peer) {
     const items = await api.listPeerFiles(peer.id);
     activeReceiveItems = items;
     if (items.length === 0) {
-      $('receiveFilesList').innerHTML = `<div class="setting-desc">No files ready on ${escapeHtml(peer.name)} yet. Open ArcDrop TV → Inbox → Add Files to Share.</div>`;
+      $('receiveFilesList').innerHTML = `<div class="setting-desc">No files ready on ${escapeHtml(peer.name)} yet. Open ArcDrop TV → History → Add Files.</div>`;
       return;
     }
-    $('btnReceiveAll').classList.remove('hidden');
-    $('btnReceiveAll').textContent = `Receive All (${items.length})`;
-    $('receiveFilesList').innerHTML = items.map((f, idx) => `
-      <div class="incoming-file-row" style="align-items:center;gap:10px">
-        ${fileThumbHtml(f.name, f.mime || '', f.thumbUrl || '')}
-        <div style="min-width:0;flex:1">
-          <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.name)}</div>
-          <div style="color:var(--text-muted);font-size:11.5px">${formatBytes(f.size)}</div>
-        </div>
-        <button class="btn-primary" style="padding:6px 12px;font-size:12px" data-pull-idx="${idx}">Get</button>
-      </div>
-    `).join('');
-    $('receiveFilesList').querySelectorAll('[data-pull-idx]').forEach((b) => {
-      b.addEventListener('click', async () => {
-        const item = activeReceiveItems[Number(b.getAttribute('data-pull-idx'))];
-        if (!item) return;
-        $('receiveModal').classList.add('hidden');
-        try {
-          await api.receivePeerFiles({ peerId: peer.id, items: [item] });
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
-    });
+    renderReceiveModalList();
   } catch (err) {
     $('receiveFilesList').innerHTML = `<div class="form-msg err">${escapeHtml(err.message)}</div>`;
   }
@@ -542,7 +612,10 @@ $('btnRefreshTvFiles').addEventListener('click', () => {
 $('btnReceiveAll').addEventListener('click', async () => {
   if (!activeReceivePeerId || activeReceiveItems.length === 0) return;
   const pid = activeReceivePeerId;
-  const list = activeReceiveItems;
+  const list = receiveFilter === 'All'
+    ? activeReceiveItems
+    : activeReceiveItems.filter((it) => fileCategoryOf(it.name, it.mime || '') === receiveFilter);
+  if (list.length === 0) return;
   $('receiveModal').classList.add('hidden');
   try {
     await api.receivePeerFiles({ peerId: pid, items: list });

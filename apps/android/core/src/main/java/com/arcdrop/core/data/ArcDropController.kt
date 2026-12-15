@@ -2,16 +2,12 @@ package com.arcdrop.core.data
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.util.Size
-import java.io.ByteArrayOutputStream
+import com.arcdrop.core.ui.ThumbCache
 import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.ClipboardItem
@@ -35,6 +31,7 @@ import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +42,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class ArcDropController(
     context: Context,
@@ -61,11 +60,40 @@ class ArcDropController(
     private val peersMap = ConcurrentHashMap<String, PeerDevice>()
     private val trustedMap = ConcurrentHashMap<String, TrustedDevice>()
     private val transfersMap = ConcurrentHashMap<String, TransferProgress>()
+    private val transferSeqMap = ConcurrentHashMap<String, Long>()
+    private val transferSeq = AtomicLong(0L)
+    private val cancelledQueuedIds = ConcurrentHashMap.newKeySet<String>()
+    private val queueChannel = Channel<QueuedJob>(Channel.UNLIMITED)
     private val sharedUrisById = ConcurrentHashMap<String, Uri>()
     private val mediaCatalogMap = ConcurrentHashMap<String, Pair<InboxItem, Uri?>>()
     private val sendRetryMap = ConcurrentHashMap<String, Pair<PeerDevice, OutgoingFile>>()
     private val pullRetryMap = ConcurrentHashMap<String, Pair<PeerDevice, RemoteFileItem>>()
     private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<IncomingSession>()
+
+    private class SendBatch(
+        val peer: PeerDevice,
+        val files: List<OutgoingFile>,
+        val token: String?,
+        val remaining: AtomicInteger,
+        val okCount: AtomicInteger = AtomicInteger(0),
+        @Volatile var session: ArcDropClient.SendSessionHandle? = null,
+        @Volatile var failedReason: String? = null
+    )
+
+    private sealed class QueuedJob {
+        abstract val transferId: String
+        data class SendJob(
+            override val transferId: String,
+            val batch: SendBatch,
+            val file: OutgoingFile
+        ) : QueuedJob()
+        data class ReceiveJob(
+            override val transferId: String,
+            val peer: PeerDevice,
+            val item: RemoteFileItem,
+            val token: String?
+        ) : QueuedJob()
+    }
 
     private val deviceId: String = prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
         prefs.edit().putString("device_id", it).apply()
@@ -210,7 +238,7 @@ class ArcDropController(
                             sha256 = it.sha256,
                             fromName = it.fromName,
                             receivedAt = it.receivedAt,
-                            hasThumb = it.mime.startsWith("image/") || it.mime.startsWith("video/")
+                            hasThumb = ThumbCache.supportsThumb(it.name, it.mime)
                         )
                     )
                 }
@@ -259,10 +287,10 @@ class ArcDropController(
             val inbox = _state.value.inbox.firstOrNull { it.id == id }
             if (inbox != null) {
                 val uri = sharedUrisById[id] ?: if (inbox.path.startsWith("content://")) Uri.parse(inbox.path) else null
-                return createJpegThumb(inbox.path, uri, inbox.mime)
+                return createJpegThumb(inbox.name, inbox.path, uri, inbox.mime)
             }
             val media = mediaCatalogMap[id] ?: return null
-            return createJpegThumb(media.first.path, media.second, media.first.mime)
+            return createJpegThumb(media.first.name, media.first.path, media.second, media.first.mime)
         }
 
         override fun onSessionCreated(session: IncomingSession, autoAccepted: Boolean) {
@@ -282,6 +310,13 @@ class ArcDropController(
         }
 
         override fun onFileReceived(item: InboxItem) {
+            val cachedThumb = ThumbCache.cacheThumbnail(
+                context = appContext,
+                key = item.id,
+                fileName = item.name,
+                mime = item.mime,
+                path = item.path
+            )
             _state.update { s ->
                 val newInbox = (listOf(item) + s.inbox).take(200)
                 val newHistory = (listOf(
@@ -294,6 +329,7 @@ class ArcDropController(
                         peerType = item.fromType,
                         path = item.path,
                         mime = item.mime,
+                        thumbPath = cachedThumb,
                         sha256 = item.sha256,
                         status = "completed",
                         timestamp = item.receivedAt
@@ -333,6 +369,191 @@ class ArcDropController(
     init {
         loadList<TrustedDevice>("trusted_json").forEach { trustedMap[it.id] = it }
         _state.update { it.copy(trustedDevices = trustedMap.values.toList()) }
+        startQueueWorker()
+    }
+
+    private fun startQueueWorker() {
+        scope.launch {
+            for (job in queueChannel) {
+                if (cancelledQueuedIds.remove(job.transferId)) {
+                    if (job is QueuedJob.SendJob) {
+                        finishBatchSlot(job.batch)
+                    }
+                    continue
+                }
+                when (job) {
+                    is QueuedJob.SendJob -> executeSendJob(job)
+                    is QueuedJob.ReceiveJob -> executeReceiveJob(job)
+                }
+            }
+        }
+    }
+
+    private suspend fun executeSendJob(job: QueuedJob.SendJob) {
+        val batch = job.batch
+        val peer = batch.peer
+        val file = job.file
+        try {
+            if (batch.failedReason != null) {
+                transfersMap[job.transferId] = TransferProgress(
+                    id = job.transferId,
+                    direction = "send",
+                    peerName = peer.name,
+                    peerType = peer.type,
+                    fileName = file.name,
+                    totalBytes = file.size,
+                    transferredBytes = 0,
+                    speedBps = 0,
+                    progress = 0f,
+                    status = "failed",
+                    error = batch.failedReason,
+                    retryAvailable = true,
+                    updatedAt = System.currentTimeMillis()
+                )
+                publishTransfers()
+                recordSendHistory(peer, file, "", "failed")
+                return
+            }
+            val session = batch.session ?: run {
+                val created = client.openSendSession(peer, buildSelfInfo(), batch.files, batch.token)
+                batch.session = created
+                created
+            }
+            // Check again in case user cancelled while waiting for handshake approval
+            if (cancelledQueuedIds.remove(job.transferId)) {
+                return
+            }
+            val res = client.uploadSingleFile(peer, session, file, job.transferId) { prog ->
+                transfersMap[prog.id] = prog
+                publishTransfers()
+            }
+            if (res.ok) batch.okCount.incrementAndGet()
+            val status = if (res.ok) "completed" else if (res.cancelled) "cancelled" else "failed"
+            recordSendHistory(peer, file, res.sha256, status)
+        } catch (e: Exception) {
+            val reason = e.message ?: "Send failed"
+            if (batch.session == null) {
+                batch.failedReason = reason
+                toast(reason, isError = true)
+            }
+            transfersMap[job.transferId] = TransferProgress(
+                id = job.transferId,
+                direction = "send",
+                peerName = peer.name,
+                peerType = peer.type,
+                fileName = file.name,
+                totalBytes = file.size,
+                transferredBytes = 0,
+                speedBps = 0,
+                progress = 0f,
+                status = "failed",
+                error = reason,
+                retryAvailable = true,
+                updatedAt = System.currentTimeMillis()
+            )
+            publishTransfers()
+            recordSendHistory(peer, file, "", "failed")
+        } finally {
+            finishBatchSlot(batch)
+        }
+    }
+
+    private suspend fun finishBatchSlot(batch: SendBatch) {
+        if (batch.remaining.decrementAndGet() == 0) {
+            val sess = batch.session
+            if (sess != null) {
+                client.completeSendSession(batch.peer, sess.sessionId)
+            }
+            val ok = batch.okCount.get()
+            val total = batch.files.size
+            if (batch.failedReason == null && total > 0) {
+                if (ok == total) {
+                    toast("Sent $ok file(s) to ${batch.peer.name}")
+                } else {
+                    toast("Sent $ok / $total — tap Resend on stopped file(s)", isError = true)
+                }
+            }
+        }
+    }
+
+    private fun recordSendHistory(peer: PeerDevice, file: OutgoingFile, sha256: String, status: String) {
+        val histId = UUID.randomUUID().toString()
+        val pathStr = file.file?.absolutePath ?: (file.uri?.toString().orEmpty())
+        val cachedThumb = ThumbCache.cacheThumbnail(
+            context = appContext,
+            key = histId,
+            fileName = file.name,
+            mime = file.mime,
+            path = pathStr,
+            uri = file.uri
+        )
+        val entry = HistoryEntry(
+            id = histId,
+            direction = "send",
+            fileName = file.name,
+            size = file.size,
+            peerName = peer.name,
+            peerType = peer.type.wire,
+            path = pathStr,
+            mime = file.mime,
+            thumbPath = cachedThumb,
+            sha256 = sha256,
+            status = status,
+            timestamp = System.currentTimeMillis()
+        )
+        _state.update { s ->
+            val newHistory = (listOf(entry) + s.history).take(120)
+            saveList("history_json", newHistory)
+            s.copy(history = newHistory)
+        }
+    }
+
+    private suspend fun executeReceiveJob(job: QueuedJob.ReceiveJob) {
+        try {
+            val saved = client.downloadPeerFile(
+                peer = job.peer,
+                item = job.item,
+                downloadDir = downloadFolder,
+                customTreeUri = customTreeUri,
+                token = job.token,
+                onTransferRegistered = { tid -> pullRetryMap[tid] = job.peer to job.item },
+                transferId = job.transferId
+            ) { prog ->
+                transfersMap[prog.id] = prog
+                publishTransfers()
+            }
+            val cachedThumb = ThumbCache.cacheThumbnail(
+                context = appContext,
+                key = saved.id,
+                fileName = saved.name,
+                mime = saved.mime,
+                path = saved.path
+            )
+            _state.update { s ->
+                val newInbox = (listOf(saved) + s.inbox).take(200)
+                val newHistory = (listOf(
+                    HistoryEntry(
+                        id = saved.id,
+                        direction = "receive",
+                        fileName = saved.name,
+                        size = saved.size,
+                        peerName = job.peer.name,
+                        peerType = job.peer.type.wire,
+                        path = saved.path,
+                        mime = saved.mime,
+                        thumbPath = cachedThumb,
+                        sha256 = saved.sha256,
+                        status = "completed",
+                        timestamp = saved.receivedAt
+                    )
+                ) + s.history).take(120)
+                saveList("inbox_json", newInbox)
+                saveList("history_json", newHistory)
+                s.copy(inbox = newInbox, history = newHistory)
+            }
+        } catch (e: Exception) {
+            // downloadPeerFile already emitted failed/cancelled TransferProgress
+        }
     }
 
     fun start() {
@@ -561,7 +782,7 @@ class ArcDropController(
                             mime = mime,
                             fromName = item.fromName,
                             receivedAt = modified,
-                            hasThumb = mime.startsWith("image/") || mime.startsWith("video/")
+                            hasThumb = ThumbCache.supportsThumb(item.name, mime)
                         )
                     )
                 }
@@ -598,7 +819,7 @@ class ArcDropController(
                                     mime = mime,
                                     fromName = item.fromName,
                                     receivedAt = item.receivedAt,
-                                    hasThumb = mime.startsWith("image/") || mime.startsWith("video/")
+                                    hasThumb = ThumbCache.supportsThumb(item.name, mime)
                                 )
                             )
                         }
@@ -608,38 +829,15 @@ class ArcDropController(
         return list
     }
 
-    private fun createJpegThumb(path: String, uri: Uri?, mime: String): ByteArray? = runCatching {
-        val bmp: Bitmap? = when {
-            mime.startsWith("image/") -> {
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                if (uri != null) {
-                    appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                } else {
-                    BitmapFactory.decodeFile(path, opts)
-                }
-                val sample = maxOf(1, maxOf(opts.outWidth, opts.outHeight) / 160)
-                val dec = BitmapFactory.Options().apply { inSampleSize = sample }
-                if (uri != null) {
-                    appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, dec) }
-                } else {
-                    BitmapFactory.decodeFile(path, dec)
-                }
-            }
-            mime.startsWith("video/") -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri != null) {
-                    appContext.contentResolver.loadThumbnail(uri, Size(160, 160), null)
-                } else if (!path.startsWith("content://")) {
-                    @Suppress("DEPRECATION")
-                    ThumbnailUtils.createVideoThumbnail(path, MediaStore.Images.Thumbnails.MINI_KIND)
-                } else null
-            }
-            else -> null
-        }
-        if (bmp == null) return@runCatching null
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 72, out)
-        out.toByteArray()
-    }.getOrNull()
+    private fun createJpegThumb(fileName: String, path: String, uri: Uri?, mime: String): ByteArray? =
+        ThumbCache.createJpegBytes(
+            context = appContext,
+            fileName = fileName,
+            mime = mime,
+            path = path,
+            uri = uri,
+            maxPx = 180
+        )
 
     fun deleteHistoryEntry(id: String) {
         _state.update { s ->
@@ -650,12 +848,24 @@ class ArcDropController(
     }
 
     fun cancelTransfer(transferId: String) {
+        val prev = transfersMap[transferId]
+        if (prev?.status == "queued") {
+            cancelledQueuedIds.add(transferId)
+            transfersMap[transferId] = prev.copy(
+                status = "cancelled",
+                error = "Cancelled",
+                retryAvailable = sendRetryMap.containsKey(transferId) || pullRetryMap.containsKey(transferId),
+                updatedAt = System.currentTimeMillis()
+            )
+            publishTransfers()
+            return
+        }
         if (!client.cancelTransfer(transferId)) {
             server.cancelUpload(transferId)
         }
-        transfersMap[transferId]?.let { prev ->
-            if (prev.status == "active") {
-                transfersMap[transferId] = prev.copy(
+        transfersMap[transferId]?.let { cur ->
+            if (cur.status == "active" || cur.status == "queued") {
+                transfersMap[transferId] = cur.copy(
                     status = "cancelled",
                     error = "Cancelled",
                     retryAvailable = sendRetryMap.containsKey(transferId) || pullRetryMap.containsKey(transferId),
@@ -667,9 +877,20 @@ class ArcDropController(
     }
 
     fun cancelAllTransfers() {
+        val now = System.currentTimeMillis()
+        transfersMap.entries.forEach { (id, t) ->
+            if (t.status == "queued") {
+                cancelledQueuedIds.add(id)
+                transfersMap[id] = t.copy(
+                    status = "cancelled",
+                    error = "Cancelled",
+                    retryAvailable = sendRetryMap.containsKey(id) || pullRetryMap.containsKey(id),
+                    updatedAt = now
+                )
+            }
+        }
         client.cancelAll()
         server.cancelAllUploads()
-        val now = System.currentTimeMillis()
         transfersMap.entries.forEach { (id, t) ->
             if (t.status == "active") {
                 transfersMap[id] = t.copy(
@@ -681,18 +902,22 @@ class ArcDropController(
             }
         }
         publishTransfers()
-        toast("Cancelled active transfers")
+        toast("Cancelled active & queued transfers")
     }
 
     fun retryTransfer(transferId: String) {
         sendRetryMap[transferId]?.let { (peer, file) ->
             transfersMap.remove(transferId)
+            transferSeqMap.remove(transferId)
+            cancelledQueuedIds.remove(transferId)
             publishTransfers()
-            scope.launch { runCatching { sendOutgoing(peer, listOf(file)) } }
+            enqueueSendOutgoing(peer, listOf(file))
             return
         }
         pullRetryMap[transferId]?.let { (peer, item) ->
             transfersMap.remove(transferId)
+            transferSeqMap.remove(transferId)
+            cancelledQueuedIds.remove(transferId)
             publishTransfers()
             receiveFilesFromPeer(peer, listOf(item))
             return
@@ -707,12 +932,16 @@ class ArcDropController(
         if (retryIds.isEmpty()) return
         val sends = retryIds.mapNotNull { sendRetryMap[it] }
         val pulls = retryIds.mapNotNull { pullRetryMap[it] }
-        retryIds.forEach { transfersMap.remove(it) }
+        retryIds.forEach {
+            transfersMap.remove(it)
+            transferSeqMap.remove(it)
+            cancelledQueuedIds.remove(it)
+        }
         publishTransfers()
         sends.groupBy { it.first.id }.values.forEach { group ->
             val peer = group.first().first
             val files = group.map { it.second }
-            scope.launch { runCatching { sendOutgoing(peer, files) } }
+            enqueueSendOutgoing(peer, files)
         }
         pulls.groupBy { it.first.id }.values.forEach { group ->
             val peer = group.first().first
@@ -795,54 +1024,31 @@ class ArcDropController(
 
     fun receiveFilesFromPeer(peer: PeerDevice, items: List<RemoteFileItem>, onDone: (Result<Int>) -> Unit = {}) {
         if (items.isEmpty()) return
-        scope.launch {
-            val res = runCatching {
-                val token = trustedMap[peer.id]?.token
-                toast("Receiving ${items.size} file(s) from ${peer.name}…")
-                var count = 0
-                for (rf in items) {
-                    val saved = client.downloadPeerFile(
-                        peer = peer,
-                        item = rf,
-                        downloadDir = downloadFolder,
-                        customTreeUri = customTreeUri,
-                        token = token,
-                        onTransferRegistered = { tid -> pullRetryMap[tid] = peer to rf }
-                    ) { prog ->
-                        transfersMap[prog.id] = prog
-                        publishTransfers()
-                    }
-                    _state.update { s ->
-                        val newInbox = (listOf(saved) + s.inbox).take(200)
-                        val newHistory = (listOf(
-                            HistoryEntry(
-                                id = saved.id,
-                                direction = "receive",
-                                fileName = saved.name,
-                                size = saved.size,
-                                peerName = peer.name,
-                                peerType = peer.type.wire,
-                                path = saved.path,
-                                mime = saved.mime,
-                                sha256 = saved.sha256,
-                                status = "completed",
-                                timestamp = saved.receivedAt
-                            )
-                        ) + s.history).take(120)
-                        saveList("inbox_json", newInbox)
-                        saveList("history_json", newHistory)
-                        s.copy(inbox = newInbox, history = newHistory)
-                    }
-                    count++
-                }
-                toast("Received $count file(s) from ${peer.name}")
-                count
-            }
-            if (res.isFailure) {
-                toast(res.exceptionOrNull()?.message ?: "Receive failed", isError = true)
-            }
-            withContext(Dispatchers.Main) { onDone(res) }
+        val token = trustedMap[peer.id]?.token
+        val now = System.currentTimeMillis()
+        for (rf in items) {
+            val tid = "pull-${UUID.randomUUID()}"
+            pullRetryMap[tid] = peer to rf
+            transferSeqMap[tid] = transferSeq.incrementAndGet()
+            transfersMap[tid] = TransferProgress(
+                id = tid,
+                direction = "receive",
+                peerName = peer.name,
+                peerType = peer.type,
+                fileName = rf.name,
+                totalBytes = rf.size,
+                transferredBytes = 0,
+                speedBps = 0,
+                progress = 0f,
+                status = "queued",
+                retryAvailable = true,
+                updatedAt = now
+            )
+            queueChannel.trySend(QueuedJob.ReceiveJob(tid, peer, rf, token))
         }
+        publishTransfers()
+        toast("Queued ${items.size} file(s) from ${peer.name}")
+        onDone(Result.success(items.size))
     }
 
     fun rotatePin() {
@@ -925,7 +1131,11 @@ class ArcDropController(
     }
 
     fun clearTransfers() {
-        transfersMap.entries.removeIf { it.value.status != "active" }
+        val removed = transfersMap.entries.filter { it.value.status != "active" && it.value.status != "queued" }.map { it.key }
+        removed.forEach {
+            transfersMap.remove(it)
+            transferSeqMap.remove(it)
+        }
         publishTransfers()
     }
 
@@ -933,8 +1143,13 @@ class ArcDropController(
         if (uris.isEmpty()) return
         scope.launch {
             val result = runCatching {
+                uris.forEach { uri ->
+                    runCatching {
+                        appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
                 val outgoing = uris.map { client.describeUri(it) }
-                sendOutgoing(peer, outgoing)
+                enqueueSendOutgoing(peer, outgoing)
             }
             withContext(Dispatchers.Main) { onDone(result) }
         }
@@ -948,58 +1163,49 @@ class ArcDropController(
                     val safe = NetUtils.sanitizeFilename(it.name)
                     OutgoingFile(name = safe, size = it.length(), mime = NetUtils.guessMime(safe), file = it)
                 }
-                sendOutgoing(peer, outgoing)
+                enqueueSendOutgoing(peer, outgoing)
             }
             withContext(Dispatchers.Main) { onDone(result) }
         }
     }
 
-    private suspend fun sendOutgoing(peer: PeerDevice, outgoing: List<OutgoingFile>) {
+    private fun enqueueSendOutgoing(peer: PeerDevice, outgoing: List<OutgoingFile>) {
         if (outgoing.isEmpty()) throw IllegalStateException("No readable files selected")
         val token = trustedMap[peer.id]?.token
-        toast("Sending ${outgoing.size} file(s) to ${peer.name}…")
-        try {
-            val results = client.sendFiles(
-                peer = peer,
-                self = buildSelfInfo(),
-                files = outgoing,
-                token = token,
-                onTransferRegistered = { tid, f -> sendRetryMap[tid] = peer to f }
-            ) { prog ->
-                transfersMap[prog.id] = prog
-                publishTransfers()
-            }
-            val now = System.currentTimeMillis()
-            val added = results.map { r ->
-                HistoryEntry(
-                    id = UUID.randomUUID().toString(),
-                    direction = "send",
-                    fileName = r.file.name,
-                    size = r.file.size,
-                    peerName = peer.name,
-                    peerType = peer.type.wire,
-                    path = r.file.file?.absolutePath ?: (r.file.uri?.toString().orEmpty()),
-                    mime = r.file.mime,
-                    sha256 = r.sha256,
-                    status = if (r.ok) "completed" else if (r.cancelled) "cancelled" else "failed",
-                    timestamp = now
-                )
-            }
-            _state.update { s ->
-                val newHistory = (added + s.history).take(120)
-                saveList("history_json", newHistory)
-                s.copy(history = newHistory)
-            }
-            val okCount = results.count { it.ok }
-            val failCount = results.size - okCount
-            if (failCount == 0) {
-                toast("Sent $okCount file(s) to ${peer.name}")
-            } else {
-                toast("Sent $okCount / ${results.size} — tap Resend on stopped file(s)", isError = true)
-            }
-        } catch (e: Exception) {
-            toast(e.message ?: "Send failed", isError = true)
-            throw e
+        val batchId = UUID.randomUUID().toString()
+        val batch = SendBatch(
+            peer = peer,
+            files = outgoing,
+            token = token,
+            remaining = AtomicInteger(outgoing.size)
+        )
+        val now = System.currentTimeMillis()
+        val wasBusy = transfersMap.values.any { it.status == "active" || it.status == "queued" }
+        for (f in outgoing) {
+            val tid = "out-$batchId-${f.id}"
+            sendRetryMap[tid] = peer to f
+            transferSeqMap[tid] = transferSeq.incrementAndGet()
+            transfersMap[tid] = TransferProgress(
+                id = tid,
+                direction = "send",
+                peerName = peer.name,
+                peerType = peer.type,
+                fileName = f.name,
+                totalBytes = f.size,
+                transferredBytes = 0,
+                speedBps = 0,
+                progress = 0f,
+                status = "queued",
+                retryAvailable = true,
+                updatedAt = now
+            )
+            queueChannel.trySend(QueuedJob.SendJob(tid, batch, f))
+        }
+        publishTransfers()
+        if (wasBusy) {
+            toast("Added ${outgoing.size} file(s) to queue for ${peer.name}")
+        } else {
+            toast("Sending ${outgoing.size} file(s) to ${peer.name} (1 at a time)…")
         }
     }
 
@@ -1039,10 +1245,13 @@ class ArcDropController(
             compareBy<TransferProgress> {
                 when (it.status) {
                     "active" -> 0
-                    "failed", "cancelled" -> 1
-                    else -> 2
+                    "queued" -> 1
+                    "failed", "cancelled" -> 2
+                    else -> 3
                 }
-            }.thenByDescending { it.updatedAt }
+            }.thenBy {
+                if (it.status == "queued") (transferSeqMap[it.id] ?: it.updatedAt) else -it.updatedAt
+            }
         )
         _state.update { it.copy(transfers = list) }
     }

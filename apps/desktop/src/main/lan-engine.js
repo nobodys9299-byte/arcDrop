@@ -59,6 +59,11 @@ class ArcDropEngine extends EventEmitter {
     this.peers = new Map(); // id -> peer object
     this.sessions = new Map(); // sessionId -> incoming session
     this.transfers = new Map(); // transferId -> active/recent transfer item
+    this.transferSeq = 0;
+    this.transferSeqMap = new Map();
+    this.cancelledQueued = new Set();
+    this.outgoingQueue = [];
+    this.queueRunning = false;
     this.activeControls = new Map(); // transferId -> { abort() }
     this.retryMeta = new Map(); // transferId -> retry descriptor
     this.sharedFiles = new Map(); // fileId -> { fullPath, name, size, mime, fromName, receivedAt, sha256 }
@@ -92,11 +97,20 @@ class ArcDropEngine extends EventEmitter {
   }
 
   cancelTransfer(transferId) {
+    const t = this.transfers.get(transferId);
+    if (t && t.status === 'queued') {
+      this.cancelledQueued.add(transferId);
+      t.status = 'cancelled';
+      t.error = 'Cancelled';
+      t.retryAvailable = this.retryMeta.has(transferId);
+      t.updatedAt = Date.now();
+      this._emitState();
+      return true;
+    }
     const ctrl = this.activeControls.get(transferId);
     if (ctrl) {
       try { ctrl.abort(); } catch { /* ignore */ }
     }
-    const t = this.transfers.get(transferId);
     if (t && t.status === 'active') {
       t.status = 'cancelled';
       t.error = 'Cancelled';
@@ -111,7 +125,7 @@ class ArcDropEngine extends EventEmitter {
   cancelAllTransfers() {
     let count = 0;
     for (const [id, t] of this.transfers.entries()) {
-      if (t.status === 'active') {
+      if (t.status === 'active' || t.status === 'queued') {
         this.cancelTransfer(id);
         count += 1;
       }
@@ -123,6 +137,7 @@ class ArcDropEngine extends EventEmitter {
     for (const [id, t] of this.transfers.entries()) {
       if (t.status === 'completed') {
         this.transfers.delete(id);
+        this.transferSeqMap.delete(id);
         this.retryMeta.delete(id);
       }
     }
@@ -258,7 +273,16 @@ class ArcDropEngine extends EventEmitter {
           totalBytes: s.totalBytes,
           createdAt: s.createdAt
         })),
-      transfers: Array.from(this.transfers.values()).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 30),
+      transfers: Array.from(this.transfers.values()).sort((a, b) => {
+        const rank = (s) => s === 'active' ? 0 : s === 'queued' ? 1 : (s === 'failed' || s === 'cancelled') ? 2 : 3;
+        const ra = rank(a.status);
+        const rb = rank(b.status);
+        if (ra !== rb) return ra - rb;
+        if (a.status === 'queued') {
+          return (this.transferSeqMap.get(a.id) || 0) - (this.transferSeqMap.get(b.id) || 0);
+        }
+        return b.updatedAt - a.updatedAt;
+      }).slice(0, 60),
       history: this.state.history,
       inbox: this.state.inbox,
       clipboard: this.state.clipboard
@@ -837,6 +861,7 @@ class ArcDropEngine extends EventEmitter {
         direction: 'receive',
         fileName: savedName,
         size: receivedBytes,
+        mime,
         peerName: session.from.name,
         peerType: session.from.type,
         path: fullPath,
@@ -1070,32 +1095,68 @@ class ArcDropEngine extends EventEmitter {
     }));
   }
 
-  async receiveFilesFromPeer(peerId, items = []) {
+  receiveFilesFromPeer(peerId, items = []) {
     const peer = this.peers.get(peerId);
-    if (!peer) throw new Error('Peer is no longer reachable');
-    if (!Array.isArray(items) || items.length === 0) throw new Error('No files selected');
+    if (!peer) return Promise.reject(new Error('Peer is no longer reachable'));
+    if (!Array.isArray(items) || items.length === 0) return Promise.reject(new Error('No files selected'));
     const trusted = this.state.trustedDevices[peerId];
-    const saved = [];
-    for (const item of items) {
-      const result = await this._downloadSingleFile(peer, item, trusted?.token || '');
-      saved.push(result);
-    }
-    this.emit('toast', { kind: 'success', message: `Received ${saved.length} file(s) from ${peer.name}` });
-    return saved;
+    const now = Date.now();
+    return new Promise((resolve, reject) => {
+      const batch = {
+        kind: 'receive',
+        peer,
+        total: items.length,
+        remaining: items.length,
+        saved: [],
+        lastError: null,
+        resolve,
+        reject
+      };
+      for (const item of items) {
+        const transferId = `pull-${crypto.randomUUID()}`;
+        this.transferSeqMap.set(transferId, ++this.transferSeq);
+        this.transfers.set(transferId, {
+          id: transferId,
+          direction: 'receive',
+          peerName: peer.name,
+          peerType: peer.type,
+          fileName: item.name || 'file',
+          totalBytes: Math.max(0, Number(item.size) || 0),
+          transferredBytes: 0,
+          speedBps: 0,
+          etaSeconds: 0,
+          progress: 0,
+          status: 'queued',
+          retryAvailable: true,
+          updatedAt: now
+        });
+        this.retryMeta.set(transferId, { kind: 'receive', peerId: peer.id, remoteItem: item });
+        this.outgoingQueue.push({
+          kind: 'receive',
+          transferId,
+          peer,
+          item,
+          token: trusted?.token || '',
+          batch
+        });
+      }
+      this._emitState();
+      this._drainOutgoingQueue();
+    });
   }
 
-  _downloadSingleFile(peer, item, token) {
+  _downloadSingleFile(peer, item, token, existingTransferId) {
     return new Promise((resolve, reject) => {
       fs.mkdirSync(this.state.downloadDir, { recursive: true });
       const { fullPath, savedName } = resolveUniquePath(this.state.downloadDir, item.name || 'file');
       const partPath = `${fullPath}.part`;
-      const transferId = `pull-${crypto.randomUUID()}`;
+      const transferId = existingTransferId || `pull-${crypto.randomUUID()}`;
       const startedAt = Date.now();
       let declaredSize = Math.max(0, Number(item.size) || 0);
       let receivedBytes = 0;
       let lastEmit = 0;
 
-      const transfer = {
+      const transfer = this.transfers.get(transferId) || {
         id: transferId,
         direction: 'receive',
         peerName: peer.name,
@@ -1109,6 +1170,9 @@ class ArcDropEngine extends EventEmitter {
         status: 'active',
         updatedAt: startedAt
       };
+      transfer.fileName = savedName;
+      transfer.status = 'active';
+      transfer.updatedAt = startedAt;
       this.transfers.set(transferId, transfer);
       this.retryMeta.set(transferId, { kind: 'receive', peerId: peer.id, remoteItem: item });
       this._emitState();
@@ -1206,6 +1270,7 @@ class ArcDropEngine extends EventEmitter {
               direction: 'receive',
               fileName: savedName,
               size: receivedBytes,
+              mime: inboxItem.mime,
               peerName: peer.name,
               peerType: peer.type,
               path: fullPath,
@@ -1261,11 +1326,11 @@ class ArcDropEngine extends EventEmitter {
     return res.data;
   }
 
-  async sendFiles(peerId, filePaths, options = {}) {
+  sendFiles(peerId, filePaths, options = {}) {
     const peer = this.peers.get(peerId);
-    if (!peer) throw new Error('Peer is no longer reachable');
+    if (!peer) return Promise.reject(new Error('Peer is no longer reachable'));
     const uniquePaths = this._expandPaths(filePaths);
-    if (uniquePaths.length === 0) throw new Error('No files found inside selection');
+    if (uniquePaths.length === 0) return Promise.reject(new Error('No files found inside selection'));
 
     const files = uniquePaths.map((fullPath, idx) => {
       const stat = fs.statSync(fullPath);
@@ -1280,34 +1345,130 @@ class ArcDropEngine extends EventEmitter {
 
     const sessionId = crypto.randomUUID();
     const trusted = this.state.trustedDevices[peerId];
-    const initRes = await this._httpRequestJson(peer.host, peer.port, 'POST', '/api/v1/send-request', {
-      sessionId,
-      from: this.getSelfInfo(false),
-      pin: options.pin || undefined,
-      token: trusted?.token || undefined,
-      files: files.map(({ id, name, size, mime }) => ({ id, name, size, mime, sha256: '' }))
-    }, 10000);
+    const now = Date.now();
+    return new Promise((resolve, reject) => {
+      const batch = {
+        kind: 'send',
+        peer,
+        files,
+        sessionId,
+        uploadToken: null,
+        pin: options.pin || undefined,
+        trustedToken: trusted?.token || undefined,
+        remaining: files.length,
+        results: [],
+        failedReason: null,
+        resolve,
+        reject
+      };
+      for (const file of files) {
+        const transferId = `out-${sessionId}-${file.id}`;
+        this.transferSeqMap.set(transferId, ++this.transferSeq);
+        this.transfers.set(transferId, {
+          id: transferId,
+          direction: 'send',
+          peerName: peer.name,
+          peerType: peer.type,
+          fileName: file.name,
+          totalBytes: file.size,
+          transferredBytes: 0,
+          speedBps: 0,
+          etaSeconds: 0,
+          progress: 0,
+          status: 'queued',
+          retryAvailable: true,
+          updatedAt: now
+        });
+        this.retryMeta.set(transferId, { kind: 'send', peerId: peer.id, filePath: file.fullPath });
+        this.outgoingQueue.push({ kind: 'send', transferId, batch, file });
+      }
+      this._emitState();
+      this._drainOutgoingQueue();
+    });
+  }
 
-    let status = initRes.data?.status;
-    let uploadToken = initRes.data?.uploadToken;
-    const deadline = Date.now() + 65000;
-
-    while (status === 'pending' && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 400));
-      const poll = await this._httpRequestJson(peer.host, peer.port, 'GET', `/api/v1/session/${encodeURIComponent(sessionId)}`, undefined, 5000);
-      status = poll.data?.status;
-      uploadToken = poll.data?.uploadToken || uploadToken;
+  async _drainOutgoingQueue() {
+    if (this.queueRunning) return;
+    this.queueRunning = true;
+    try {
+      while (this.outgoingQueue.length > 0) {
+        const job = this.outgoingQueue.shift();
+        if (this.cancelledQueued.delete(job.transferId)) {
+          await this._finishBatchSlot(job.batch);
+          continue;
+        }
+        if (job.kind === 'send') {
+          await this._executeSendJob(job);
+        } else if (job.kind === 'receive') {
+          await this._executeReceiveJob(job);
+        }
+      }
+    } finally {
+      this.queueRunning = false;
     }
+  }
 
-    if (status !== 'accepted' || !uploadToken) {
-      throw new Error(initRes.data?.reason || (status === 'pending' ? 'Request timed out' : 'Transfer declined'));
-    }
+  async _executeSendJob(job) {
+    const { batch, file, transferId } = job;
+    const { peer, sessionId } = batch;
+    const transfer = this.transfers.get(transferId);
+    try {
+      if (batch.failedReason) {
+        if (transfer) {
+          transfer.status = 'failed';
+          transfer.error = batch.failedReason;
+          transfer.retryAvailable = true;
+          transfer.updatedAt = Date.now();
+          this._emitState();
+        }
+        this.state.history.unshift({
+          id: crypto.randomUUID(),
+          direction: 'send',
+          fileName: file.name,
+          size: file.size,
+          mime: file.mime,
+          peerName: peer.name,
+          peerType: peer.type,
+          path: file.fullPath,
+          sha256: '',
+          status: 'failed',
+          timestamp: Date.now()
+        });
+        this.state.history = this.state.history.slice(0, 120);
+        this._saveState();
+        this._emitState();
+        return;
+      }
 
-    const results = [];
-    for (const file of files) {
-      const transferId = `out-${sessionId}-${file.id}`;
+      if (!batch.uploadToken) {
+        const initRes = await this._httpRequestJson(peer.host, peer.port, 'POST', '/api/v1/send-request', {
+          sessionId,
+          from: this.getSelfInfo(false),
+          pin: batch.pin,
+          token: batch.trustedToken,
+          files: batch.files.map(({ id, name, size, mime }) => ({ id, name, size, mime, sha256: '' }))
+        }, 10000);
+        let status = initRes.data?.status;
+        let uploadToken = initRes.data?.uploadToken;
+        const deadline = Date.now() + 65000;
+        while (status === 'pending' && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 400));
+          const poll = await this._httpRequestJson(peer.host, peer.port, 'GET', `/api/v1/session/${encodeURIComponent(sessionId)}`, undefined, 5000);
+          status = poll.data?.status;
+          uploadToken = poll.data?.uploadToken || uploadToken;
+        }
+        if (status !== 'accepted' || !uploadToken) {
+          throw new Error(initRes.data?.reason || (status === 'pending' ? 'Request timed out' : 'Transfer declined'));
+        }
+        batch.uploadToken = uploadToken;
+      }
+
+      if (this.cancelledQueued.delete(transferId)) {
+        return;
+      }
+
       const startedAt = Date.now();
-      const transfer = {
+      const activeTx = transfer || {
         id: transferId,
         direction: 'send',
         peerName: peer.name,
@@ -1321,57 +1482,99 @@ class ArcDropEngine extends EventEmitter {
         status: 'active',
         updatedAt: startedAt
       };
-      this.transfers.set(transferId, transfer);
-      this.retryMeta.set(transferId, { kind: 'send', peerId: peer.id, filePath: file.fullPath });
+      activeTx.status = 'active';
+      activeTx.updatedAt = startedAt;
+      this.transfers.set(transferId, activeTx);
       this._emitState();
 
-      try {
-        const res = await this._uploadSingleFile(peer, sessionId, file, uploadToken, transfer, startedAt);
-        results.push(res);
+      const res = await this._uploadSingleFile(peer, sessionId, file, batch.uploadToken, activeTx, startedAt);
+      batch.results.push(res);
+      this.state.history.unshift({
+        id: crypto.randomUUID(),
+        direction: 'send',
+        fileName: file.name,
+        size: file.size,
+        mime: file.mime,
+        peerName: peer.name,
+        peerType: peer.type,
+        path: file.fullPath,
+        sha256: res.sha256 || '',
+        status: 'completed',
+        timestamp: Date.now()
+      });
+      this.state.history = this.state.history.slice(0, 120);
+      this._saveState();
+      this._emitState();
+    } catch (err) {
+      if (!batch.uploadToken) {
+        batch.failedReason = err.message || 'Transfer failed';
+      }
+      if (transfer && transfer.status !== 'cancelled') {
+        transfer.status = 'failed';
+        transfer.error = err.message || 'Transfer failed';
+        transfer.retryAvailable = true;
+        transfer.updatedAt = Date.now();
+      }
+      this.state.history.unshift({
+        id: crypto.randomUUID(),
+        direction: 'send',
+        fileName: file.name,
+        size: file.size,
+        mime: file.mime,
+        peerName: peer.name,
+        peerType: peer.type,
+        path: file.fullPath,
+        sha256: '',
+        status: transfer?.status === 'cancelled' ? 'cancelled' : 'failed',
+        timestamp: Date.now()
+      });
+      this.state.history = this.state.history.slice(0, 120);
+      this._saveState();
+      this._emitState();
+    } finally {
+      await this._finishBatchSlot(batch);
+    }
+  }
 
-        const now = Date.now();
-        this.state.history.unshift({
-          id: crypto.randomUUID(),
-          direction: 'send',
-          fileName: file.name,
-          size: file.size,
-          peerName: peer.name,
-          peerType: peer.type,
-          path: file.fullPath,
-          sha256: res.sha256 || '',
-          status: 'completed',
-          timestamp: now
-        });
-        this.state.history = this.state.history.slice(0, 120);
-        this._saveState();
-        this._emitState();
-      } catch (err) {
-        const now = Date.now();
-        this.state.history.unshift({
-          id: crypto.randomUUID(),
-          direction: 'send',
-          fileName: file.name,
-          size: file.size,
-          peerName: peer.name,
-          peerType: peer.type,
-          path: file.fullPath,
-          sha256: '',
-          status: transfer.status === 'cancelled' ? 'cancelled' : 'failed',
-          timestamp: now
-        });
-        this.state.history = this.state.history.slice(0, 120);
-        this._saveState();
-        this._emitState();
+  async _executeReceiveJob(job) {
+    const { batch, peer, item, token, transferId } = job;
+    try {
+      const result = await this._downloadSingleFile(peer, item, token, transferId);
+      batch.saved.push(result);
+    } catch (err) {
+      batch.lastError = err;
+    } finally {
+      await this._finishBatchSlot(batch);
+    }
+  }
+
+  async _finishBatchSlot(batch) {
+    batch.remaining -= 1;
+    if (batch.remaining > 0) return;
+    if (batch.kind === 'send') {
+      if (batch.uploadToken) {
+        await this._httpRequestJson(batch.peer.host, batch.peer.port, 'POST', `/api/v1/session/${encodeURIComponent(batch.sessionId)}/complete`, {}, 5000).catch(() => {});
+      }
+      if (batch.failedReason && batch.results.length === 0) {
+        batch.reject(new Error(batch.failedReason));
+        return;
+      }
+      if (batch.results.length === batch.files.length) {
+        this.emit('toast', { kind: 'success', message: `Sent ${batch.results.length} file(s) to ${batch.peer.name}` });
+      } else {
+        this.emit('toast', { kind: 'error', message: `Sent ${batch.results.length}/${batch.files.length} — click Resend on stopped file(s)` });
+      }
+      batch.resolve(batch.results);
+    } else if (batch.kind === 'receive') {
+      if (batch.saved.length > 0) {
+        this.emit('toast', { kind: 'success', message: `Received ${batch.saved.length} file(s) from ${batch.peer.name}` });
+        batch.resolve(batch.saved);
+      } else if (batch.lastError) {
+        batch.reject(batch.lastError);
+      } else {
+        batch.resolve([]);
       }
     }
-
-    await this._httpRequestJson(peer.host, peer.port, 'POST', `/api/v1/session/${encodeURIComponent(sessionId)}/complete`, {}, 5000).catch(() => {});
-    if (results.length === files.length) {
-      this.emit('toast', { kind: 'success', message: `Sent ${results.length} file(s) to ${peer.name}` });
-    } else {
-      this.emit('toast', { kind: 'error', message: `Sent ${results.length}/${files.length} — click Resend on stopped file(s)` });
-    }
-    return results;
   }
 
   _uploadSingleFile(peer, sessionId, file, uploadToken, transfer, startedAt) {

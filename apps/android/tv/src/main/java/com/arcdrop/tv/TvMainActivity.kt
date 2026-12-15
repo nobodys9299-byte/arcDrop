@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -103,7 +104,12 @@ class TvMainActivity : ComponentActivity() {
 private fun ArcDropTvApp(controller: ArcDropController) {
     val state by controller.state.collectAsState()
     var section by remember { mutableIntStateOf(0) } // 0 Receive (+Nearby), 1 History (Sent/Received), 2 Settings
+    var showAllOverlay by remember { mutableStateOf(false) }
     val context = LocalContext.current
+
+    BackHandler(enabled = section != 0) {
+        section = 0
+    }
 
     val sharePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) controller.addSharedFilesFromDevice(uris)
@@ -242,14 +248,16 @@ private fun ArcDropTvApp(controller: ArcDropController) {
             }
         }
 
-        // Big-screen multi-file transfer queue with live speed, Cancel & Resend
+        // Big-screen multi-file transfer queue with live speed, View All, Cancel & Resend
         val nowMs = System.currentTimeMillis()
         val activeTransfers = state.transfers.filter { it.status == "active" }
+        val queuedTransfers = state.transfers.filter { it.status == "queued" }
         val failedTransfers = state.transfers.filter { (it.status == "failed" || it.status == "cancelled") && it.retryAvailable }
-        val recentDone = if (activeTransfers.isEmpty() && failedTransfers.isEmpty()) {
+        val recentDone = if (activeTransfers.isEmpty() && queuedTransfers.isEmpty() && failedTransfers.isEmpty()) {
             state.transfers.filter { it.status == "completed" && (nowMs - it.updatedAt) < 8_000L }
         } else emptyList()
-        val overlayItems = activeTransfers + failedTransfers + recentDone
+        val overlayItems = activeTransfers + queuedTransfers + failedTransfers + recentDone
+        val displayedOverlay = if (showAllOverlay) overlayItems else overlayItems.take(4)
         if (overlayItems.isNotEmpty()) {
             Column(
                 modifier = Modifier
@@ -258,14 +266,17 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                     .width(740.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(ArcColors.SurfaceElevated.copy(alpha = 0.97f))
-                    .border(2.dp, if (failedTransfers.isNotEmpty() && activeTransfers.isEmpty()) ArcColors.Danger else ArcColors.Cyan, RoundedCornerShape(24.dp))
+                    .border(2.dp, if (failedTransfers.isNotEmpty() && activeTransfers.isEmpty() && queuedTransfers.isEmpty()) ArcColors.Danger else ArcColors.Cyan, RoundedCornerShape(24.dp))
                     .padding(horizontal = 24.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
                         when {
+                            activeTransfers.isNotEmpty() && queuedTransfers.isNotEmpty() ->
+                                "Transferring 1 file • ${queuedTransfers.size} queued"
                             activeTransfers.isNotEmpty() -> "Transferring ${activeTransfers.size} file(s)"
+                            queuedTransfers.isNotEmpty() -> "${queuedTransfers.size} file(s) queued"
                             failedTransfers.isNotEmpty() -> "${failedTransfers.size} transfer(s) stopped"
                             else -> "Transfer complete"
                         },
@@ -274,7 +285,12 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                         fontWeight = FontWeight.Bold
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (activeTransfers.isNotEmpty()) {
+                        if (overlayItems.size > 4) {
+                            TvActionButton(if (showAllOverlay) "Show Less" else "View All (${overlayItems.size})", ArcIcons.History) {
+                                showAllOverlay = !showAllOverlay
+                            }
+                        }
+                        if (activeTransfers.isNotEmpty() || queuedTransfers.isNotEmpty()) {
                             TvActionButton("Cancel All", ArcIcons.Close) { controller.cancelAllTransfers() }
                         }
                         if (failedTransfers.isNotEmpty()) {
@@ -283,15 +299,16 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                     }
                 }
                 LazyColumn(
-                    modifier = Modifier.height(minOf(overlayItems.size * 76, 220).dp),
+                    modifier = Modifier.height(minOf(displayedOverlay.size * 76, if (showAllOverlay) 380 else 220).dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(overlayItems, key = { it.id }) { tx ->
+                    items(displayedOverlay, key = { it.id }) { tx ->
                         val pct = (tx.progress * 100).toInt().coerceIn(0, 100)
                         val speedText = if (tx.speedBps > 0L) NetUtils.formatSpeed(tx.speedBps) else "Starting…"
                         val accent = when (tx.status) {
                             "completed" -> ArcColors.Success
                             "failed", "cancelled" -> ArcColors.Danger
+                            "queued" -> ArcColors.Indigo
                             else -> ArcColors.Cyan
                         }
                         Row(
@@ -305,6 +322,7 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                                     Text(
                                         when (tx.status) {
                                             "completed" -> "Done • $speedText"
+                                            "queued" -> "Queued"
                                             "cancelled" -> "Cancelled"
                                             "failed" -> "Failed"
                                             else -> "$pct% • $speedText"
@@ -321,7 +339,7 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                                     trackColor = ArcColors.Border
                                 )
                             }
-                            if (tx.status == "active") {
+                            if (tx.status == "active" || tx.status == "queued") {
                                 TvActionButton("Cancel", ArcIcons.Close) { controller.cancelTransfer(tx.id) }
                             } else if ((tx.status == "failed" || tx.status == "cancelled") && tx.retryAvailable) {
                                 TvActionButton("Resend", ArcIcons.Refresh) { controller.retryTransfer(tx.id) }
@@ -465,6 +483,8 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
 
 private data class TvHistRow(
     val id: String,
+    val thumbKey: String,
+    val thumbPath: String?,
     val name: String,
     val mime: String,
     val size: Long,
@@ -491,6 +511,8 @@ private fun TvHistoryStage(
                 out.add(
                     TvHistRow(
                         id = "h-${h.id}",
+                        thumbKey = h.id,
+                        thumbPath = h.thumbPath,
                         name = h.fileName,
                         mime = h.mime,
                         size = h.size,
@@ -509,6 +531,8 @@ private fun TvHistoryStage(
                 out.add(
                     TvHistRow(
                         id = "i-${i.id}",
+                        thumbKey = i.id,
+                        thumbPath = null,
                         name = i.name,
                         mime = i.mime,
                         size = i.size,
@@ -578,7 +602,14 @@ private fun TvHistoryStage(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        FileThumbnail(fileName = row.name, mime = row.mime, localPath = row.path, size = 50.dp)
+                        FileThumbnail(
+                            fileName = row.name,
+                            mime = row.mime,
+                            localPath = row.path,
+                            thumbKey = row.thumbKey,
+                            thumbPath = row.thumbPath,
+                            size = 52.dp
+                        )
                         Column(Modifier.weight(1f)) {
                             Text(row.name, color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(row.sub, color = ArcColors.TextMuted, fontSize = 13.5.sp)

@@ -152,3 +152,48 @@ test('interactive approval flow accepts pending request and streams file', async
     fs.rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('FIFO send queue transfers strictly one file at a time and pre-queues extras', async () => {
+  const dirA = tempDir('arcdrop-qa-');
+  const dirB = tempDir('arcdrop-qb-');
+  const f1 = path.join(dirA, 'one.bin');
+  const f2 = path.join(dirA, 'two.bin');
+  const f3 = path.join(dirA, 'three.bin');
+  fs.writeFileSync(f1, crypto.randomBytes(256 * 1024));
+  fs.writeFileSync(f2, crypto.randomBytes(256 * 1024));
+  fs.writeFileSync(f3, crypto.randomBytes(256 * 1024));
+
+  const sender = new ArcDropEngine({ dataDir: dirA, downloadDir: path.join(dirA, 'dl'), httpPort: 0, disableDiscovery: true, deviceName: 'PC' });
+  const receiver = new ArcDropEngine({ dataDir: dirB, downloadDir: path.join(dirB, 'dl'), httpPort: 0, disableDiscovery: true, deviceName: 'TV', deviceType: 'tv' });
+
+  let maxConcurrentActive = 0;
+  let sawQueued = false;
+  sender.on('state', (snap) => {
+    const active = snap.transfers.filter(t => t.status === 'active').length;
+    const queued = snap.transfers.filter(t => t.status === 'queued').length;
+    if (active > maxConcurrentActive) maxConcurrentActive = active;
+    if (queued > 0) sawQueued = true;
+  });
+
+  await sender.start();
+  await receiver.start();
+  try {
+    const tvSelf = receiver.getSelfInfo(true);
+    const peer = await sender.pairWithHost('127.0.0.1', tvSelf.port, tvSelf.pin);
+    // Fire two overlapping sendFiles calls simultaneously
+    const p1 = sender.sendFiles(peer.id, [f1, f2]);
+    const p2 = sender.sendFiles(peer.id, [f3]);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.length, 2);
+    assert.equal(r2.length, 1);
+    assert.equal(maxConcurrentActive, 1);
+    assert.equal(sawQueued, true);
+    assert.equal(sender.state.history.filter(h => h.direction === 'send').length, 3);
+    assert.ok(sender.state.history.every(h => typeof h.mime === 'string' && h.mime.length > 0));
+  } finally {
+    await sender.stop();
+    await receiver.stop();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
