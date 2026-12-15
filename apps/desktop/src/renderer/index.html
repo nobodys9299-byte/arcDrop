@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; img-src 'self' data: http:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http:;" />
   <title>ArcDrop</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -154,7 +154,7 @@
           </div>
 
           <div class="card composer-card">
-            <textarea id="clipInput" placeholder="Paste text or a https:// link to beam…"></textarea>
+            <textarea id="clipInput" placeholder="Paste text or a https:// link to send…"></textarea>
             <div class="composer-bar">
               <select id="clipTarget" class="select-input"></select>
               <button class="btn-primary" id="btnSendClip">Send Snippet</button>
@@ -248,17 +248,8 @@
                   <div class="setting-title">Pairing PIN</div>
                   <div class="setting-desc">Required when pairing a new phone or TV via QR or IP.</div>
                 </div>
-                <div class="inline-field">
-                  <span class="pin-display" id="settingsPin">----</span>
-                  <button class="btn-secondary" id="btnRotatePin">Rotate</button>
-                </div>
+                <span class="pin-display" id="settingsPin">----</span>
               </div>
-            </div>
-
-            <div class="card setting-card full-span">
-              <div class="setting-title">Trusted Devices</div>
-              <div class="setting-desc" style="margin-bottom:12px">Devices you paired with can beam files without waiting for approval.</div>
-              <div id="trustedList" class="list-stack compact"></div>
             </div>
           </div>
         </section>
@@ -309,13 +300,13 @@
   <div class="modal-backdrop hidden" id="incomingModal">
     <div class="modal-card narrow">
       <div class="modal-head">
-        <h2>Incoming Beam</h2>
+        <h2>Incoming Files</h2>
       </div>
       <p class="subtitle" id="incomingFrom">—</p>
       <div class="incoming-files" id="incomingFiles"></div>
       <label class="check-row">
         <input type="checkbox" id="incomingTrust" />
-        <span>Trust this device for faster future transfers</span>
+        <span>Remember this device for faster future transfers</span>
       </label>
       <div class="modal-actions">
         <button class="btn-secondary" id="btnDeclineIncoming">Decline</button>

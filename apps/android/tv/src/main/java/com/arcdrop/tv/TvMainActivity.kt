@@ -1,5 +1,6 @@
 package com.arcdrop.tv
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -27,17 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import com.arcdrop.core.ui.ArcColors
-import com.arcdrop.core.ui.ArcDropLogoMark
-import com.arcdrop.core.ui.ArcDropTheme
-import com.arcdrop.core.ui.ArcIcons
-import com.arcdrop.core.ui.QrCodeCard
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -70,8 +63,13 @@ import com.arcdrop.core.data.ArcDropController
 import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.DeviceType
-import com.arcdrop.core.model.InboxItem
 import com.arcdrop.core.net.NetUtils
+import com.arcdrop.core.ui.ArcColors
+import com.arcdrop.core.ui.ArcDropLogoMark
+import com.arcdrop.core.ui.ArcDropTheme
+import com.arcdrop.core.ui.ArcIcons
+import com.arcdrop.core.ui.FileThumbnail
+import com.arcdrop.core.ui.QrCodeCard
 import java.io.File
 
 class TvMainActivity : ComponentActivity() {
@@ -104,13 +102,30 @@ class TvMainActivity : ComponentActivity() {
 @Composable
 private fun ArcDropTvApp(controller: ArcDropController) {
     val state by controller.state.collectAsState()
-    var section by remember { mutableIntStateOf(0) } // 0 Receive (+Nearby), 1 Inbox (Received/Sent), 2 History, 3 Settings
+    var section by remember { mutableIntStateOf(0) } // 0 Receive (+Nearby), 1 History (Sent/Received), 2 Settings
     val context = LocalContext.current
+
     val sharePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) controller.addSharedFilesFromDevice(uris)
     }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         if (treeUri != null) controller.setCustomDownloadTree(treeUri)
+    }
+    val mediaPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        Toast.makeText(context, "TV media access updated", Toast.LENGTH_SHORT).show()
+    }
+
+    LaunchedEffect(Unit) {
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            )
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        runCatching { mediaPermLauncher.launch(perms) }
     }
 
     LaunchedEffect(state.latestToast?.id) {
@@ -136,7 +151,7 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                 .padding(horizontal = 36.dp, vertical = 28.dp),
             horizontalArrangement = Arrangement.spacedBy(32.dp)
         ) {
-            // Left D-pad Navigation Rail
+            // Left D-pad Navigation Rail (Receive, History, Settings)
             Column(
                 modifier = Modifier
                     .width(230.dp)
@@ -157,17 +172,15 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                     }
 
                     TvNavButton("Receive", ArcIcons.QrCode, section == 0) { section = 0 }
-                    TvNavButton("Inbox (${state.inbox.size})", ArcIcons.Folder, section == 1) { section = 1 }
-                    TvNavButton("History (${state.history.size})", ArcIcons.History, section == 2) { section = 2 }
-                    TvNavButton("Settings", ArcIcons.Settings, section == 3) { section = 3 }
+                    TvNavButton("History (${state.history.size + state.inbox.size})", ArcIcons.History, section == 1) { section = 1 }
+                    TvNavButton("Settings", ArcIcons.Settings, section == 2) { section = 2 }
                 }
 
-                // Live Wi-Fi pill
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(ArcColors.Surface.copy(alpha = 0.8f))
+                        .background(ArcColors.Surface.copy(alpha = 0.85f))
                         .border(1.dp, ArcColors.Border, RoundedCornerShape(18.dp))
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -194,27 +207,35 @@ private fun ArcDropTvApp(controller: ArcDropController) {
             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                 when (section) {
                     0 -> TvReceiveStage(state = state, controller = controller)
-                    1 -> TvInboxStage(
+                    1 -> TvHistoryStage(
                         state = state,
                         onOpen = { path, mime -> openPathOnTv(context, path, mime) },
                         onAddFiles = {
                             runCatching { sharePicker.launch(arrayOf("*/*")) }.onFailure {
                                 Toast.makeText(context, "No file picker found on this TV", Toast.LENGTH_SHORT).show()
                             }
-                        }
-                    )
-                    2 -> TvHistoryStage(
-                        state = state,
-                        onOpen = { path, mime -> openPathOnTv(context, path, mime) },
+                        },
                         onClear = { controller.clearHistory() }
                     )
-                    3 -> TvSettingsStage(
+                    2 -> TvSettingsStage(
                         state = state,
                         controller = controller,
                         onPickFolder = {
                             runCatching { folderPicker.launch(null) }.onFailure {
-                                Toast.makeText(context, "No folder picker on this TV — use App Folder or Public Downloads", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "No folder picker on this TV", Toast.LENGTH_SHORT).show()
                             }
+                        },
+                        onAllowMedia = {
+                            val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                arrayOf(
+                                    Manifest.permission.READ_MEDIA_IMAGES,
+                                    Manifest.permission.READ_MEDIA_VIDEO,
+                                    Manifest.permission.READ_MEDIA_AUDIO
+                                )
+                            } else {
+                                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                            }
+                            runCatching { mediaPermLauncher.launch(perms) }
                         }
                     )
                 }
@@ -228,13 +249,13 @@ private fun ArcDropTvApp(controller: ArcDropController) {
         val recentDone = if (activeTransfers.isEmpty() && failedTransfers.isEmpty()) {
             state.transfers.filter { it.status == "completed" && (nowMs - it.updatedAt) < 8_000L }
         } else emptyList()
-        val overlayItems = (activeTransfers + failedTransfers + recentDone)
+        val overlayItems = activeTransfers + failedTransfers + recentDone
         if (overlayItems.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 22.dp)
-                    .width(720.dp)
+                    .width(740.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(ArcColors.SurfaceElevated.copy(alpha = 0.97f))
                     .border(2.dp, if (failedTransfers.isNotEmpty() && activeTransfers.isEmpty()) ArcColors.Danger else ArcColors.Cyan, RoundedCornerShape(24.dp))
@@ -312,19 +333,12 @@ private fun ArcDropTvApp(controller: ArcDropController) {
         }
     }
 
-    // D-pad friendly incoming approval dialog
     state.pendingRequest?.let { req ->
         AlertDialog(
             onDismissRequest = { controller.respondToPending(false, false) },
             containerColor = ArcColors.SurfaceElevated,
-            title = { Text("Incoming Beam from ${req.fromName}", color = ArcColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "${req.files.size} file(s) • ${NetUtils.formatBytes(req.totalBytes)}",
-                    color = ArcColors.TextMuted,
-                    fontSize = 16.sp
-                )
-            },
+            title = { Text("Incoming Files from ${req.fromName}", color = ArcColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold) },
+            text = { Text("${req.files.size} file(s) • ${NetUtils.formatBytes(req.totalBytes)}", color = ArcColors.TextMuted, fontSize = 16.sp) },
             dismissButton = {
                 Button(
                     onClick = { controller.respondToPending(false, false) },
@@ -334,8 +348,8 @@ private fun ArcDropTvApp(controller: ArcDropController) {
             confirmButton = {
                 Button(
                     onClick = { controller.respondToPending(true, true) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = ArcColors.Bg)
-                ) { Text("Accept & Trust", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
+                ) { Text("Accept", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
             }
         )
     }
@@ -366,8 +380,6 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
                 lineHeight = 26.sp
             )
 
-            Spacer(Modifier.height(4.dp))
-
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -388,16 +400,14 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.padding(top = 6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.padding(top = 4.dp)) {
                 TvActionButton("Scan Wi-Fi", ArcIcons.Refresh) { controller.triggerDiscovery() }
-                TvActionButton("New PIN", ArcIcons.QrCode) { controller.rotatePin() }
             }
 
-            // Embedded Nearby Devices inside Receive view (replaces separate Nearby tab)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 8.dp)
+                    .padding(top = 6.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(ArcColors.Surface.copy(alpha = 0.85f))
                     .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
@@ -431,7 +441,6 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
                         ) {
                             Icon(icon, null, tint = ArcColors.Cyan, modifier = Modifier.size(22.dp))
                             Text(peer.name, color = ArcColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (peer.trusted) Icon(ArcIcons.CheckCircle, null, tint = ArcColors.Success, modifier = Modifier.size(16.dp))
                             Text("${peer.host}:${peer.port}", color = ArcColors.TextMuted, fontSize = 12.sp)
                         }
                     }
@@ -454,86 +463,91 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
     }
 }
 
+private data class TvHistRow(
+    val id: String,
+    val name: String,
+    val mime: String,
+    val size: Long,
+    val direction: String, // send | receive
+    val sub: String,
+    val path: String
+)
+
 @Composable
-private fun TvNearbyStage(state: ArcDropState, controller: ArcDropController) {
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Nearby Devices", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
-            TvActionButton("Scan Wi-Fi", ArcIcons.Refresh) { controller.triggerDiscovery() }
-        }
-        if (state.peers.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(220.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(ArcColors.Surface)
-                    .border(1.dp, ArcColors.Border, RoundedCornerShape(24.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("Searching your Wi-Fi for phones and computers…", color = ArcColors.TextMuted, fontSize = 19.sp)
+private fun TvHistoryStage(
+    state: ArcDropState,
+    onOpen: (String, String) -> Unit,
+    onAddFiles: () -> Unit,
+    onClear: () -> Unit
+) {
+    var filter by remember { mutableIntStateOf(0) } // 0 All, 1 Sent, 2 Received
+
+    val merged = remember(state.history, state.inbox) {
+        val out = mutableListOf<TvHistRow>()
+        val seen = HashSet<String>()
+        state.history.forEach { h ->
+            val key = "${h.fileName}:${h.size}:${h.direction}"
+            if (seen.add(key)) {
+                out.add(
+                    TvHistRow(
+                        id = "h-${h.id}",
+                        name = h.fileName,
+                        mime = h.mime,
+                        size = h.size,
+                        direction = h.direction,
+                        sub = "${h.direction.uppercase()} • ${h.status.uppercase()} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}",
+                        path = h.path
+                    )
+                )
             }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp)
-            ) {
-                items(state.peers, key = { it.id }) { peer ->
-                    var focused by remember { mutableStateOf(false) }
-                    val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "peerScale")
-                    val icon = when (peer.type) {
-                        DeviceType.TV -> ArcIcons.Tv
-                        DeviceType.DESKTOP -> ArcIcons.Desktop
-                        DeviceType.MOBILE -> ArcIcons.Phone
-                    }
-                    Row(
-                        modifier = Modifier
-                            .scale(scale)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(if (focused) ArcColors.SurfaceElevated else ArcColors.Surface)
-                            .border(if (focused) 2.5.dp else 1.dp, if (focused) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(24.dp))
-                            .onFocusChanged { focused = it.isFocused }
-                            .focusable()
-                            .clickable { controller.triggerDiscovery() }
-                            .padding(24.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        Icon(icon, null, tint = ArcColors.Cyan, modifier = Modifier.size(40.dp))
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(peer.name, color = ArcColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                                if (peer.trusted) Icon(ArcIcons.CheckCircle, null, tint = ArcColors.Success, modifier = Modifier.size(18.dp))
-                            }
-                            Text("${peer.host}:${peer.port}", color = ArcColors.TextMuted, fontSize = 14.sp)
-                        }
-                    }
+        }
+        state.inbox.forEach { i ->
+            val isSent = i.fromName.startsWith("Shared from ")
+            val dir = if (isSent) "send" else "receive"
+            val key = "${i.name}:${i.size}:$dir"
+            if (seen.add(key)) {
+                out.add(
+                    TvHistRow(
+                        id = "i-${i.id}",
+                        name = i.name,
+                        mime = i.mime,
+                        size = i.size,
+                        direction = dir,
+                        sub = "${if (isSent) "SENT" else "RECEIVED"} • ${i.fromName} • ${NetUtils.formatBytes(i.size)}",
+                        path = i.path
+                    )
+                )
+            }
+        }
+        out
+    }
+
+    val visible = merged.filter {
+        when (filter) {
+            1 -> it.direction == "send"
+            2 -> it.direction == "receive"
+            else -> true
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("History", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvActionButton("Add Files", ArcIcons.Upload) { onAddFiles() }
+                if (state.history.isNotEmpty()) {
+                    TvActionButton("Clear", ArcIcons.Delete) { onClear() }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun TvInboxStage(state: ArcDropState, onOpen: (String, String) -> Unit, onAddFiles: () -> Unit) {
-    var mode by remember { mutableIntStateOf(0) } // 0 Received, 1 Sent / Shared
-    val receivedItems = state.inbox.filterNot { it.fromName.startsWith("Shared from ") }
-    val sentSharedItems = state.inbox.filter { it.fromName.startsWith("Shared from ") }
-
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("TV Inbox", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
-            TvActionButton("Add Files to Share", ArcIcons.Upload) { onAddFiles() }
-        }
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            TvActionButton("Received (${receivedItems.size})", if (mode == 0) ArcIcons.CheckCircle else ArcIcons.Download) { mode = 0 }
-            TvActionButton("Sent / Shared (${sentSharedItems.size})", if (mode == 1) ArcIcons.CheckCircle else ArcIcons.Upload) { mode = 1 }
+            TvActionButton("All (${merged.size})", if (filter == 0) ArcIcons.CheckCircle else ArcIcons.History) { filter = 0 }
+            TvActionButton("Sent (${merged.count { it.direction == "send" }})", if (filter == 1) ArcIcons.CheckCircle else ArcIcons.Upload) { filter = 1 }
+            TvActionButton("Received (${merged.count { it.direction == "receive" }})", if (filter == 2) ArcIcons.CheckCircle else ArcIcons.Download) { filter = 2 }
         }
 
-        val activeList = if (mode == 0) receivedItems else sentSharedItems
-        if (activeList.isEmpty()) {
+        if (visible.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -543,75 +557,11 @@ private fun TvInboxStage(state: ArcDropState, onOpen: (String, String) -> Unit, 
                     .border(1.dp, ArcColors.Border, RoundedCornerShape(24.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    if (mode == 0) "No received files yet. Send something from your phone or PC!"
-                    else "No shared/sent files yet. Select 'Add Files to Share' above.",
-                    color = ArcColors.TextMuted,
-                    fontSize = 19.sp
-                )
+                Text("No files here yet.", color = ArcColors.TextMuted, fontSize = 19.sp)
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(activeList, key = { it.id }) { item ->
-                    var focused by remember { mutableStateOf(false) }
-                    val scale by animateFloatAsState(if (focused) 1.02f else 1f, label = "inboxScale")
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .scale(scale)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(if (focused) ArcColors.SurfaceElevated else ArcColors.Surface)
-                            .border(if (focused) 2.5.dp else 1.dp, if (focused) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(20.dp))
-                            .onFocusChanged { focused = it.isFocused }
-                            .focusable()
-                            .clickable { onOpen(item.path, item.mime) }
-                            .padding(horizontal = 24.dp, vertical = 18.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(item.name, color = ArcColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${NetUtils.formatBytes(item.size)} • ${item.fromName}", color = ArcColors.TextMuted, fontSize = 14.sp)
-                        }
-                        Icon(ArcIcons.Play, contentDescription = "Open", tint = ArcColors.Cyan, modifier = Modifier.size(30.dp))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TvHistoryStage(state: ArcDropState, onOpen: (String, String) -> Unit, onClear: () -> Unit) {
-    var filter by remember { mutableIntStateOf(0) } // 0 All, 1 Sent, 2 Received
-    val items = state.history.filter {
-        when (filter) {
-            1 -> it.direction == "send"
-            2 -> it.direction == "receive"
-            else -> true
-        }
-    }
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Transfer History", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
-            if (state.history.isNotEmpty()) {
-                TvActionButton("Clear History", ArcIcons.Delete) { onClear() }
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            TvActionButton("All", if (filter == 0) ArcIcons.CheckCircle else ArcIcons.History) { filter = 0 }
-            TvActionButton("Sent", if (filter == 1) ArcIcons.CheckCircle else ArcIcons.Upload) { filter = 1 }
-            TvActionButton("Received", if (filter == 2) ArcIcons.CheckCircle else ArcIcons.Download) { filter = 2 }
-        }
-        if (items.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(24.dp)).background(ArcColors.Surface).border(1.dp, ArcColors.Border, RoundedCornerShape(24.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("No transfers recorded yet.", color = ArcColors.TextMuted, fontSize = 19.sp)
-            }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(items, key = { it.id }) { h ->
+                items(visible, key = { it.id }) { row ->
                     var focused by remember { mutableStateOf(false) }
                     val scale by animateFloatAsState(if (focused) 1.02f else 1f, label = "histScale")
                     Row(
@@ -623,16 +573,18 @@ private fun TvHistoryStage(state: ArcDropState, onOpen: (String, String) -> Unit
                             .border(if (focused) 2.5.dp else 1.dp, if (focused) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(20.dp))
                             .onFocusChanged { focused = it.isFocused }
                             .focusable()
-                            .clickable { if (h.path.isNotBlank()) onOpen(h.path, h.mime) }
-                            .padding(horizontal = 24.dp, vertical = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .clickable { if (row.path.isNotBlank()) onOpen(row.path, row.mime) }
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
+                        FileThumbnail(fileName = row.name, mime = row.mime, localPath = row.path, size = 50.dp)
                         Column(Modifier.weight(1f)) {
-                            Text(h.fileName, color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${h.direction.uppercase()} • ${h.status.uppercase()} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}", color = ArcColors.TextMuted, fontSize = 14.sp)
+                            Text(row.name, color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(row.sub, color = ArcColors.TextMuted, fontSize = 13.5.sp)
                         }
-                        if (h.path.isNotBlank()) {
-                            Icon(ArcIcons.Play, contentDescription = "Open", tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
+                        if (row.path.isNotBlank()) {
+                            TvActionButton("Open", ArcIcons.Play) { onOpen(row.path, row.mime) }
                         }
                     }
                 }
@@ -642,7 +594,12 @@ private fun TvHistoryStage(state: ArcDropState, onOpen: (String, String) -> Unit
 }
 
 @Composable
-private fun TvSettingsStage(state: ArcDropState, controller: ArcDropController, onPickFolder: () -> Unit) {
+private fun TvSettingsStage(
+    state: ArcDropState,
+    controller: ArcDropController,
+    onPickFolder: () -> Unit,
+    onAllowMedia: () -> Unit
+) {
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("TV Settings", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -668,22 +625,21 @@ private fun TvSettingsStage(state: ArcDropState, controller: ArcDropController, 
             enabled = state.autoAccept,
             onToggle = { controller.setAutoAccept(!state.autoAccept) }
         )
-        val isPublic = state.downloadDir.contains("/Download/ArcDrop") && !state.downloadDir.contains("/Android/data/")
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(20.dp))
                 .background(ArcColors.Surface)
                 .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
-                .padding(horizontal = 24.dp, vertical = 16.dp),
+                .padding(horizontal = 24.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text("Download Folder", color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-            Text(state.downloadDir, color = ArcColors.TextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(state.downloadDir, color = ArcColors.TextMuted, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("Files are saved inside an ArcDrop subfolder automatically.", color = ArcColors.TextMuted, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 TvActionButton("Choose Folder", ArcIcons.Folder) { onPickFolder() }
-                TvActionButton(if (!isPublic) "App Folder ✓" else "App Folder", ArcIcons.Folder) { controller.setDownloadDir(false) }
-                TvActionButton(if (isPublic) "Public Downloads ✓" else "Public Downloads", ArcIcons.Folder) { controller.setDownloadDir(true) }
+                TvActionButton("Allow TV File Browse", ArcIcons.CheckCircle) { onAllowMedia() }
             }
         }
     }
@@ -735,12 +691,12 @@ private fun TvActionButton(label: String, icon: ImageVector, onClick: () -> Unit
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable { onClick() }
-            .padding(horizontal = 22.dp, vertical = 13.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(icon, null, tint = if (focused) ArcColors.Bg else ArcColors.Cyan, modifier = Modifier.size(20.dp))
-        Text(label, color = if (focused) ArcColors.Bg else ArcColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        Icon(icon, null, tint = if (focused) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else ArcColors.Cyan, modifier = Modifier.size(19.dp))
+        Text(label, color = if (focused) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else ArcColors.TextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -766,27 +722,6 @@ private fun TvToggleTile(title: String, subtitle: String, enabled: Boolean, onTo
             Text(subtitle, color = ArcColors.TextMuted, fontSize = 14.sp)
         }
         Text(if (enabled) "ON" else "OFF", color = if (enabled) ArcColors.Success else ArcColors.TextMuted, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
-    }
-}
-
-@Composable
-private fun TvActionTile(title: String, subtitle: String, onClick: () -> Unit) {
-    var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.02f else 1f, label = "tileScale")
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .scale(scale)
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (focused) ArcColors.SurfaceElevated else ArcColors.Surface)
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(20.dp))
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable { onClick() }
-            .padding(horizontal = 24.dp, vertical = 20.dp)
-    ) {
-        Text(title, color = ArcColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text(subtitle, color = ArcColors.TextMuted, fontSize = 14.sp)
     }
 }
 

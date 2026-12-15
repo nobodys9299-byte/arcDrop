@@ -178,6 +178,7 @@ class ArcDropEngine extends EventEmitter {
     }
     const id = loaded.id || crypto.randomUUID();
     const defaultName = options.deviceName || os.hostname() || 'ArcDrop PC';
+    const baseDir = options.downloadDir ? path.resolve(options.downloadDir) : (loaded.downloadDir || getDefaultDownloadDir());
     return {
       id,
       name: loaded.name || defaultName,
@@ -185,7 +186,7 @@ class ArcDropEngine extends EventEmitter {
       accepting: loaded.accepting !== undefined ? Boolean(loaded.accepting) : true,
       autoAccept: loaded.autoAccept !== undefined ? Boolean(loaded.autoAccept) : false,
       theme: ['dark', 'light', 'amoled'].includes(loaded.theme) ? loaded.theme : 'dark',
-      downloadDir: options.downloadDir || loaded.downloadDir || getDefaultDownloadDir(),
+      downloadDir: baseDir,
       trustedDevices: loaded.trustedDevices || {}, // id -> { id, name, type, token, fingerprint, pairedAt }
       history: Array.isArray(loaded.history) ? loaded.history.slice(0, 120) : [],
       inbox: Array.isArray(loaded.inbox) ? loaded.inbox.slice(0, 200) : [],
@@ -282,7 +283,10 @@ class ArcDropEngine extends EventEmitter {
       this.state.theme = patch.theme;
     }
     if (typeof patch.downloadDir === 'string' && patch.downloadDir.trim()) {
-      const target = path.resolve(patch.downloadDir.trim());
+      let target = path.resolve(patch.downloadDir.trim());
+      if (path.basename(target).toLowerCase() !== 'arcdrop') {
+        target = path.join(target, 'ArcDrop');
+      }
       fs.mkdirSync(target, { recursive: true });
       this.state.downloadDir = target;
     }
@@ -886,8 +890,23 @@ class ArcDropEngine extends EventEmitter {
         return this._sendJson(res, 403, { ok: false, error: 'Pair with PIN first to receive files' });
       }
       return this._sendJson(res, 200, {
-        items: this.state.inbox.map(({ path: _p, ...rest }) => rest)
+        items: this.state.inbox.map(({ path: _p, ...rest }) => ({
+          ...rest,
+          hasThumb: /^image\//i.test(rest.mime || '')
+        }))
       });
+    }
+
+    const thumbMatch = pathname.match(/^\/api\/v1\/thumb\/([^/]+)$/);
+    if (method === 'GET' && thumbMatch) {
+      const id = decodeURIComponent(thumbMatch[1]);
+      const item = this.state.inbox.find(i => i.id === id);
+      if (!item || !item.path || !fs.existsSync(item.path) || !/^image\//i.test(item.mime || '')) {
+        return this._sendJson(res, 404, { ok: false });
+      }
+      res.writeHead(200, { 'Content-Type': item.mime || 'image/jpeg', 'Cache-Control': 'max-age=300' });
+      fs.createReadStream(item.path).pipe(res);
+      return;
     }
 
     const dlMatch = pathname.match(/^\/api\/v1\/download\/([^/]+)$/);
@@ -1043,7 +1062,12 @@ class ArcDropEngine extends EventEmitter {
     if (res.status !== 200) {
       throw new Error(res.data?.error || `Could not load files (HTTP ${res.status})`);
     }
-    return Array.isArray(res.data.items) ? res.data.items : [];
+    const items = Array.isArray(res.data.items) ? res.data.items : [];
+    const tokQs = trusted?.token ? `?token=${encodeURIComponent(trusted.token)}` : '';
+    return items.map((it) => ({
+      ...it,
+      thumbUrl: it.hasThumb ? `http://${peer.host}:${peer.port}/api/v1/thumb/${encodeURIComponent(it.id)}${tokQs}` : ''
+    }));
   }
 
   async receiveFilesFromPeer(peerId, items = []) {

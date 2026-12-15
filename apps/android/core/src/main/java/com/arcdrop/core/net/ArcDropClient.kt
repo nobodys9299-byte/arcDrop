@@ -428,12 +428,24 @@ class ArcDropClient(private val context: Context) {
                         mime = it.get("mime")?.asString ?: NetUtils.guessMime(name),
                         sha256 = it.get("sha256")?.asString.orEmpty(),
                         fromName = it.get("fromName")?.asString ?: peer.name,
-                        receivedAt = it.get("receivedAt")?.asLong ?: 0L
+                        receivedAt = it.get("receivedAt")?.asLong ?: 0L,
+                        hasThumb = it.get("hasThumb")?.asBoolean ?: false
                     )
                 )
             }
             out
         }
+    }
+
+    suspend fun fetchThumbnailBytes(peer: PeerDevice, id: String, token: String?): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            val qs = if (!token.isNullOrBlank()) "?token=${enc(token)}" else ""
+            val builder = Request.Builder().url("http://${peer.host}:${peer.port}/api/v1/thumb/${enc(id)}$qs").get()
+            if (!token.isNullOrBlank()) builder.header("X-ArcDrop-Token", token)
+            http.newCall(builder.build()).execute().use { res ->
+                if (res.isSuccessful) res.body?.bytes() else null
+            }
+        }.getOrNull()
     }
 
     suspend fun downloadPeerFile(

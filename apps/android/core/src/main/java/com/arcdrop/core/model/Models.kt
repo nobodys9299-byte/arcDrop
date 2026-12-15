@@ -152,7 +152,8 @@ data class RemoteFileItem(
     val mime: String,
     val sha256: String = "",
     val fromName: String = "",
-    val receivedAt: Long = 0L
+    val receivedAt: Long = 0L,
+    val hasThumb: Boolean = false
 )
 
 data class ToastEvent(

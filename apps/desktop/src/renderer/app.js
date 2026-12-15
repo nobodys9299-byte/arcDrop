@@ -98,6 +98,24 @@ function formatEta(remainingBytes, speedBps) {
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m left`;
 }
 
+function fileThumbHtml(name, mime = '', thumbUrl = '') {
+  const ext = String(name || '').split('.').pop().toLowerCase();
+  let label = 'FILE';
+  let color = '#6366F1';
+  if (/^image\//.test(mime) || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].includes(ext)) { label = 'IMG'; color = '#06B6D4'; }
+  else if (/^video\//.test(mime) || ['mp4', 'mkv', 'mov', 'avi', 'webm'].includes(ext)) { label = 'VID'; color = '#8B5CF6'; }
+  else if (/^audio\//.test(mime) || ['mp3', 'wav', 'm4a', 'flac', 'ogg'].includes(ext)) { label = 'AUD'; color = '#EC4899'; }
+  else if (ext === 'pdf' || mime === 'application/pdf') { label = 'PDF'; color = '#F43F5E'; }
+  else if (['doc', 'docx', 'txt', 'md'].includes(ext)) { label = 'DOC'; color = '#3B82F6'; }
+  else if (['xls', 'xlsx', 'csv'].includes(ext)) { label = 'XLS'; color = '#10B981'; }
+  else if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) { label = 'ZIP'; color = '#F59E0B'; }
+  else if (ext === 'apk') { label = 'APK'; color = '#22C55E'; }
+  if (thumbUrl) {
+    return `<div style="width:40px;height:40px;border-radius:10px;overflow:hidden;flex-shrink:0;border:1px solid ${color}66;background:${color}22"><img src="${escapeHtml(thumbUrl)}" alt="" style="width:100%;height:100%;object-fit:cover" /></div>`;
+  }
+  return `<div style="width:40px;height:40px;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:10.5px;font-weight:800;color:${color};background:${color}22;border:1px solid ${color}55">${label}</div>`;
+}
+
 function escapeHtml(str) {
   return String(str || '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -378,19 +396,20 @@ function render(snapshot) {
     b.addEventListener('click', () => api.openUrl(b.getAttribute('data-open-url')));
   });
 
-  // History with filters, Open, Folder, and Delete buttons
+  // History with thumbnails, filters, Open & Folder buttons on both Sent & Received
   const filteredHistory = history.filter((h) => historyFilter === 'all' ? true : h.direction === historyFilter);
   $('historyList').innerHTML = filteredHistory.length === 0
     ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent, received, and stopped files appear here with Open and Folder buttons.</p></div>`
     : filteredHistory.map((h) => `
       <div class="list-row">
+        ${fileThumbHtml(h.fileName, h.mime || '')}
         <span class="dir-badge ${h.direction === 'send' ? 'out' : 'in'}">${h.direction === 'send' ? 'SENT' : 'RECV'}</span>
         <div class="list-main">
           <div class="list-title">${escapeHtml(h.fileName)}</div>
           <div class="list-sub">${formatBytes(h.size)} • ${h.direction === 'send' ? 'To' : 'From'} ${escapeHtml(h.peerName)} • ${escapeHtml((h.status || 'completed').toUpperCase())} • ${new Date(h.timestamp).toLocaleString()}</div>
         </div>
         <div class="list-actions">
-          ${h.path && h.status === 'completed' ? `<button class="btn-secondary" data-open-file="${escapeHtml(h.path)}">Open</button><button class="btn-ghost" data-reveal-file="${escapeHtml(h.path)}">Folder</button>` : ''}
+          ${h.path ? `<button class="btn-secondary" data-open-file="${escapeHtml(h.path)}">Open</button><button class="btn-ghost" data-reveal-file="${escapeHtml(h.path)}">Folder</button>` : ''}
           <button class="btn-ghost" style="color:var(--danger)" data-del-hist="${escapeHtml(h.id)}">×</button>
         </div>
       </div>
@@ -398,22 +417,6 @@ function render(snapshot) {
   $('historyList').querySelectorAll('[data-open-file]').forEach((b) => b.addEventListener('click', () => api.openFile(b.getAttribute('data-open-file'))));
   $('historyList').querySelectorAll('[data-reveal-file]').forEach((b) => b.addEventListener('click', () => api.revealFile(b.getAttribute('data-reveal-file'))));
   $('historyList').querySelectorAll('[data-del-hist]').forEach((b) => b.addEventListener('click', () => api.deleteHistoryItem(b.getAttribute('data-del-hist'))));
-
-  // Trusted devices
-  $('trustedList').innerHTML = trustedDevices.length === 0
-    ? `<div class="setting-desc">No paired devices yet. Scan the QR code from ArcDrop Mobile or TV to trust a device.</div>`
-    : trustedDevices.map((d) => `
-      <div class="list-row">
-        <div class="list-main">
-          <div class="list-title">${escapeHtml(d.name)}</div>
-          <div class="list-sub">${escapeHtml(d.type.toUpperCase())} • Fingerprint ${escapeHtml(d.fingerprint || '')}</div>
-        </div>
-        <button class="btn-ghost" data-remove-trusted="${escapeHtml(d.id)}">Revoke</button>
-      </div>
-    `).join('');
-  $('trustedList').querySelectorAll('[data-remove-trusted]').forEach((b) => {
-    b.addEventListener('click', () => api.removeTrusted(b.getAttribute('data-remove-trusted')));
-  });
 
   // Pending incoming prompt
   if (pendingRequests.length > 0) {
@@ -505,6 +508,7 @@ async function openReceiveModal(peer) {
     $('btnReceiveAll').textContent = `Receive All (${items.length})`;
     $('receiveFilesList').innerHTML = items.map((f, idx) => `
       <div class="incoming-file-row" style="align-items:center;gap:10px">
+        ${fileThumbHtml(f.name, f.mime || '', f.thumbUrl || '')}
         <div style="min-width:0;flex:1">
           <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.name)}</div>
           <div style="color:var(--text-muted);font-size:11.5px">${formatBytes(f.size)}</div>
@@ -588,12 +592,8 @@ $('btnChangeFolder').addEventListener('click', async () => {
   const dir = await api.pickFolder();
   if (dir) {
     await api.updateSettings({ downloadDir: dir });
-    showToast('Download folder updated', 'success');
+    showToast('Download folder set (saves inside ArcDrop subfolder)', 'success');
   }
-});
-$('btnRotatePin').addEventListener('click', async () => {
-  await api.updateSettings({ rotatePin: true });
-  showToast('Pairing PIN rotated', 'success');
 });
 
 // Theme selector & quick cycle

@@ -2,10 +2,16 @@ package com.arcdrop.core.data
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.util.Size
+import java.io.ByteArrayOutputStream
 import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.ClipboardItem
@@ -56,6 +62,7 @@ class ArcDropController(
     private val trustedMap = ConcurrentHashMap<String, TrustedDevice>()
     private val transfersMap = ConcurrentHashMap<String, TransferProgress>()
     private val sharedUrisById = ConcurrentHashMap<String, Uri>()
+    private val mediaCatalogMap = ConcurrentHashMap<String, Pair<InboxItem, Uri?>>()
     private val sendRetryMap = ConcurrentHashMap<String, Pair<PeerDevice, OutgoingFile>>()
     private val pullRetryMap = ConcurrentHashMap<String, Pair<PeerDevice, RemoteFileItem>>()
     private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<IncomingSession>()
@@ -187,22 +194,75 @@ class ArcDropController(
 
         override fun inboxItems(): List<InboxItem> = _state.value.inbox
 
+        override fun remoteCatalogItems(): List<RemoteFileItem> {
+            val out = mutableListOf<RemoteFileItem>()
+            val seenNames = HashSet<String>()
+            // 1. Always include ArcDrop inbox & manually shared files first
+            for (it in _state.value.inbox) {
+                val key = "${it.name}:${it.size}"
+                if (seenNames.add(key)) {
+                    out.add(
+                        RemoteFileItem(
+                            id = it.id,
+                            name = it.name,
+                            size = it.size,
+                            mime = it.mime,
+                            sha256 = it.sha256,
+                            fromName = it.fromName,
+                            receivedAt = it.receivedAt,
+                            hasThumb = it.mime.startsWith("image/") || it.mime.startsWith("video/")
+                        )
+                    )
+                }
+            }
+            // 2. On TV, automatically include photos, videos, audio, and Downloads on the TV
+            if (deviceType == DeviceType.TV) {
+                val scanned = scanTvDeviceFiles(120)
+                for (rf in scanned) {
+                    val key = "${rf.name}:${rf.size}"
+                    if (seenNames.add(key)) {
+                        out.add(rf)
+                    }
+                }
+            }
+            return out.take(150)
+        }
+
         override fun openDownloadStream(id: String): Pair<InboxItem, java.io.InputStream>? {
-            val item = _state.value.inbox.firstOrNull { it.id == id } ?: return null
-            val sharedUri = sharedUrisById[id]
-            if (sharedUri != null) {
-                val stream = runCatching { appContext.contentResolver.openInputStream(sharedUri) }.getOrNull()
-                    ?: return null
-                return item to stream
+            val item = _state.value.inbox.firstOrNull { it.id == id }
+            if (item != null) {
+                val sharedUri = sharedUrisById[id]
+                if (sharedUri != null) {
+                    val stream = runCatching { appContext.contentResolver.openInputStream(sharedUri) }.getOrNull() ?: return null
+                    return item to stream
+                }
+                if (item.path.startsWith("content://")) {
+                    val stream = runCatching { appContext.contentResolver.openInputStream(Uri.parse(item.path)) }.getOrNull() ?: return null
+                    return item to stream
+                }
+                val file = File(item.path)
+                if (!file.exists()) return null
+                return item to java.io.FileInputStream(file)
             }
-            if (item.path.startsWith("content://")) {
-                val stream = runCatching { appContext.contentResolver.openInputStream(Uri.parse(item.path)) }.getOrNull()
-                    ?: return null
-                return item to stream
+            val media = mediaCatalogMap[id] ?: return null
+            val (meta, uri) = media
+            if (uri != null) {
+                val stream = runCatching { appContext.contentResolver.openInputStream(uri) }.getOrNull() ?: return null
+                return meta to stream
             }
-            val file = File(item.path)
+            val file = File(meta.path)
             if (!file.exists()) return null
-            return item to java.io.FileInputStream(file)
+            return meta to java.io.FileInputStream(file)
+        }
+
+        override fun loadThumbnailBytes(id: String): ByteArray? {
+            val inbox = _state.value.inbox.firstOrNull { it.id == id }
+            if (inbox != null) {
+                val uri = sharedUrisById[id] ?: if (inbox.path.startsWith("content://")) Uri.parse(inbox.path) else null
+                return createJpegThumb(inbox.path, uri, inbox.mime)
+            }
+            val media = mediaCatalogMap[id] ?: return null
+            return createJpegThumb(media.first.path, media.second, media.first.mime)
         }
 
         override fun onSessionCreated(session: IncomingSession, autoAccepted: Boolean) {
@@ -401,18 +461,185 @@ class ArcDropController(
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
         }
-        customTreeUri = treeUri
-        val label = runCatching {
-            val id = DocumentsContract.getTreeDocumentId(treeUri)
-            id.replace(':', '/')
-        }.getOrDefault(treeUri.lastPathSegment ?: "Custom folder")
+        val baseLabel = runCatching {
+            DocumentsContract.getTreeDocumentId(treeUri).replace(':', '/')
+        }.getOrDefault(treeUri.lastPathSegment ?: "Selected")
+
+        // Automatically reuse or create an "ArcDrop" subfolder inside the chosen folder
+        val arcDropFolderUri = findOrCreateArcDropChild(treeUri)
+        val effectiveUri = arcDropFolderUri ?: treeUri
+        val finalLabel = if (baseLabel.endsWith("/ArcDrop", ignoreCase = true) || baseLabel.equals("ArcDrop", ignoreCase = true)) {
+            baseLabel
+        } else {
+            "${baseLabel.trimEnd('/')}/ArcDrop"
+        }
+
+        customTreeUri = effectiveUri
         prefs.edit()
-            .putString("download_tree_uri", treeUri.toString())
-            .putString("download_tree_label", label)
+            .putString("download_tree_uri", effectiveUri.toString())
+            .putString("download_tree_label", finalLabel)
             .apply()
-        _state.update { it.copy(downloadDir = label) }
-        toast("Saving received files to: $label")
+        _state.update { it.copy(downloadDir = finalLabel) }
+        toast("Saving received files to: $finalLabel")
     }
+
+    private fun findOrCreateArcDropChild(treeUri: Uri): Uri? = runCatching {
+        val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        appContext.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val name = c.getString(1) ?: continue
+                val mime = c.getString(2) ?: continue
+                if (name.equals("ArcDrop", ignoreCase = true) && mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val existingId = c.getString(0)
+                    return@runCatching DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
+                }
+            }
+        }
+        val parentDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        DocumentsContract.createDocument(appContext.contentResolver, parentDoc, DocumentsContract.Document.MIME_TYPE_DIR, "ArcDrop")
+    }.getOrNull()
+
+    fun fetchPeerThumb(peer: PeerDevice, id: String, onDone: (ByteArray?) -> Unit) {
+        scope.launch {
+            val bytes = client.fetchThumbnailBytes(peer, id, trustedMap[peer.id]?.token)
+            withContext(Dispatchers.Main) { onDone(bytes) }
+        }
+    }
+
+    private fun scanTvDeviceFiles(maxItems: Int): List<RemoteFileItem> {
+        val list = mutableListOf<RemoteFileItem>()
+        // Scan MediaStore.Files for images, videos, audio, PDFs, APKs, docs, zips
+        runCatching {
+            val collection = MediaStore.Files.getContentUri("external")
+            val proj = arrayOf(
+                MediaStore.Files.FileColumns._ID,
+                MediaStore.Files.FileColumns.DISPLAY_NAME,
+                MediaStore.Files.FileColumns.SIZE,
+                MediaStore.Files.FileColumns.MIME_TYPE,
+                MediaStore.Files.FileColumns.DATE_MODIFIED,
+                MediaStore.Files.FileColumns.MEDIA_TYPE
+            )
+            val sort = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+            appContext.contentResolver.query(collection, proj, "${MediaStore.Files.FileColumns.SIZE} > 0", null, sort)?.use { c ->
+                while (c.moveToNext() && list.size < maxItems) {
+                    val rowId = c.getLong(0)
+                    val name = c.getString(1) ?: continue
+                    val size = c.getLong(2)
+                    val mime = c.getString(3) ?: NetUtils.guessMime(name)
+                    val modified = c.getLong(4) * 1000L
+                    val mediaType = c.getInt(5)
+                    val contentUri = when (mediaType) {
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, rowId)
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> android.content.ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, rowId)
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> android.content.ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, rowId)
+                        else -> android.content.ContentUris.withAppendedId(collection, rowId)
+                    }
+                    val id = "tvmedia-$rowId"
+                    val item = InboxItem(
+                        id = id,
+                        name = NetUtils.sanitizeFilename(name),
+                        size = size,
+                        mime = mime,
+                        sha256 = "",
+                        path = contentUri.toString(),
+                        fromName = _state.value.deviceName,
+                        fromType = DeviceType.TV.wire,
+                        receivedAt = modified
+                    )
+                    mediaCatalogMap[id] = item to contentUri
+                    list.add(
+                        RemoteFileItem(
+                            id = id,
+                            name = item.name,
+                            size = size,
+                            mime = mime,
+                            fromName = item.fromName,
+                            receivedAt = modified,
+                            hasThumb = mime.startsWith("image/") || mime.startsWith("video/")
+                        )
+                    )
+                }
+            }
+        }
+        // Also check readable files directly inside public Downloads folder
+        runCatching {
+            val pubDl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (pubDl.exists() && pubDl.isDirectory) {
+                pubDl.listFiles()?.filter { it.isFile && it.canRead() && !it.name.startsWith(".") }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.take(40)
+                    ?.forEach { f ->
+                        if (list.size < maxItems) {
+                            val id = "tvdl-${f.name}-${f.length()}"
+                            val mime = NetUtils.guessMime(f.name)
+                            val item = InboxItem(
+                                id = id,
+                                name = NetUtils.sanitizeFilename(f.name),
+                                size = f.length(),
+                                mime = mime,
+                                sha256 = "",
+                                path = f.absolutePath,
+                                fromName = _state.value.deviceName,
+                                fromType = DeviceType.TV.wire,
+                                receivedAt = f.lastModified()
+                            )
+                            mediaCatalogMap[id] = item to null
+                            list.add(
+                                RemoteFileItem(
+                                    id = id,
+                                    name = item.name,
+                                    size = item.size,
+                                    mime = mime,
+                                    fromName = item.fromName,
+                                    receivedAt = item.receivedAt,
+                                    hasThumb = mime.startsWith("image/") || mime.startsWith("video/")
+                                )
+                            )
+                        }
+                    }
+            }
+        }
+        return list
+    }
+
+    private fun createJpegThumb(path: String, uri: Uri?, mime: String): ByteArray? = runCatching {
+        val bmp: Bitmap? = when {
+            mime.startsWith("image/") -> {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                if (uri != null) {
+                    appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                } else {
+                    BitmapFactory.decodeFile(path, opts)
+                }
+                val sample = maxOf(1, maxOf(opts.outWidth, opts.outHeight) / 160)
+                val dec = BitmapFactory.Options().apply { inSampleSize = sample }
+                if (uri != null) {
+                    appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, dec) }
+                } else {
+                    BitmapFactory.decodeFile(path, dec)
+                }
+            }
+            mime.startsWith("video/") -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri != null) {
+                    appContext.contentResolver.loadThumbnail(uri, Size(160, 160), null)
+                } else if (!path.startsWith("content://")) {
+                    @Suppress("DEPRECATION")
+                    ThumbnailUtils.createVideoThumbnail(path, MediaStore.Images.Thumbnails.MINI_KIND)
+                } else null
+            }
+            else -> null
+        }
+        if (bmp == null) return@runCatching null
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 72, out)
+        out.toByteArray()
+    }.getOrNull()
 
     fun deleteHistoryEntry(id: String) {
         _state.update { s ->

@@ -53,7 +53,20 @@ class ArcDropServer(
         fun downloadDir(): File
         fun openUploadDestination(rawName: String, mime: String): UploadDestination
         fun inboxItems(): List<InboxItem>
+        fun remoteCatalogItems(): List<RemoteFileItem> = inboxItems().map {
+            RemoteFileItem(
+                id = it.id,
+                name = it.name,
+                size = it.size,
+                mime = it.mime,
+                sha256 = it.sha256,
+                fromName = it.fromName,
+                receivedAt = it.receivedAt,
+                hasThumb = it.mime.startsWith("image/") || it.mime.startsWith("video/")
+            )
+        }
         fun openDownloadStream(id: String): Pair<InboxItem, InputStream>?
+        fun loadThumbnailBytes(id: String): ByteArray? = null
         fun onSessionCreated(session: IncomingSession, autoAccepted: Boolean)
         fun onSessionCompleted(session: IncomingSession)
         fun onTransferProgress(progress: TransferProgress)
@@ -337,7 +350,7 @@ class ArcDropServer(
                 sendJson(output, 403, mapOf("ok" to false, "error" to "Connect/pair with PIN first to receive files"))
                 return
             }
-            val publicItems = callbacks.inboxItems().map {
+            val publicItems = callbacks.remoteCatalogItems().map {
                 mapOf(
                     "id" to it.id,
                     "name" to it.name,
@@ -345,11 +358,36 @@ class ArcDropServer(
                     "mime" to it.mime,
                     "sha256" to it.sha256,
                     "fromName" to it.fromName,
-                    "fromType" to it.fromType,
-                    "receivedAt" to it.receivedAt
+                    "receivedAt" to it.receivedAt,
+                    "hasThumb" to it.hasThumb
                 )
             }
             sendJson(output, 200, mapOf("items" to publicItems))
+            return
+        }
+
+        if (method == "GET" && path.startsWith("/api/v1/thumb/")) {
+            val token = query["token"] ?: headers["x-arcdrop-token"]
+            if (!callbacks.isAccepting() || (!callbacks.isAutoAccept() && !callbacks.isTokenValid(token))) {
+                sendJson(output, 403, mapOf("ok" to false, "error" to "Unauthorized"))
+                return
+            }
+            val id = URLDecoder.decode(path.removePrefix("/api/v1/thumb/"), "UTF-8")
+            val jpeg = callbacks.loadThumbnailBytes(id)
+            if (jpeg == null || jpeg.isEmpty()) {
+                sendJson(output, 404, mapOf("ok" to false, "error" to "No thumbnail"))
+                return
+            }
+            val header = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: image/jpeg\r\n")
+                append("Content-Length: ${jpeg.size}\r\n")
+                append("Cache-Control: max-age=300\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            output.write(header.toByteArray(Charsets.US_ASCII))
+            output.write(jpeg)
+            output.flush()
             return
         }
 

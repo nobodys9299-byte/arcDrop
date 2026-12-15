@@ -55,6 +55,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -75,7 +76,6 @@ import com.arcdrop.core.data.ArcDropController
 import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.DeviceType
-import com.arcdrop.core.model.InboxItem
 import com.arcdrop.core.model.PeerDevice
 import com.arcdrop.core.model.RemoteFileItem
 import com.arcdrop.core.model.TransferProgress
@@ -84,6 +84,7 @@ import com.arcdrop.core.ui.ArcColors
 import com.arcdrop.core.ui.ArcDropLogoMark
 import com.arcdrop.core.ui.ArcDropTheme
 import com.arcdrop.core.ui.ArcIcons
+import com.arcdrop.core.ui.FileThumbnail
 import com.arcdrop.core.ui.QrCodeCard
 import java.io.File
 
@@ -149,7 +150,6 @@ class MainActivity : ComponentActivity() {
             if (!streamUris.isNullOrEmpty()) collected.addAll(streamUris)
         }
 
-        // Some Android file managers place shared URIs in clipData instead of EXTRA_STREAM
         intent.clipData?.let { cd ->
             for (i in 0 until cd.itemCount) {
                 cd.getItemAt(i).uri?.let { collected.add(it) }
@@ -159,7 +159,6 @@ class MainActivity : ComponentActivity() {
         if (collected.isNotEmpty()) {
             sharedUris.clear()
             sharedUris.addAll(collected)
-            // Automatically jump straight to QR scanner when opened via Share sheet
             autoScanTrigger.intValue += 1
         }
     }
@@ -172,22 +171,50 @@ private fun ArcDropMobileApp(
     autoScanTrigger: Int
 ) {
     val state by controller.state.collectAsState()
-    var tab by remember { mutableIntStateOf(if (autoScanTrigger > 0) 1 else 0) }
-    var forceOpenScanner by remember { mutableIntStateOf(autoScanTrigger) }
+    var tab by remember { mutableIntStateOf(0) } // 0 Send, 1 History, 2 Settings
+    var scannerOpen by remember { mutableStateOf(autoScanTrigger > 0) }
+    var showQrModal by remember { mutableStateOf(false) }
+    var textTargetPeer by remember { mutableStateOf<PeerDevice?>(null) }
+    var textDraft by remember { mutableStateOf("") }
+    var pendingSendPeer by remember { mutableStateOf<PeerDevice?>(null) }
+
     val snackbar = remember { SnackbarHostState() }
     var receivePeer by remember { mutableStateOf<PeerDevice?>(null) }
     var receiveFiles by remember { mutableStateOf<List<RemoteFileItem>>(emptyList()) }
     var receiveLoading by remember { mutableStateOf(false) }
     var receiveError by remember { mutableStateOf<String?>(null) }
+    val remoteThumbs = remember { mutableStateMapOf<String, ByteArray>() }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            val target = pendingSendPeer
+            pendingSendPeer = null
+            if (target != null) {
+                controller.sendUris(target, uris)
+            } else {
+                stagedUris.addAll(uris)
+            }
+        } else {
+            pendingSendPeer = null
+        }
+    }
 
     fun loadFromTv(peer: PeerDevice) {
         receivePeer = peer
         receiveLoading = true
         receiveError = null
+        remoteThumbs.clear()
         controller.fetchPeerFiles(peer) { res ->
             receiveLoading = false
             res.onSuccess { list ->
                 receiveFiles = list
+                list.filter { it.hasThumb }.take(40).forEach { rf ->
+                    controller.fetchPeerThumb(peer, rf.id) { bytes ->
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            remoteThumbs[rf.id] = bytes
+                        }
+                    }
+                }
             }.onFailure { err ->
                 receiveFiles = emptyList()
                 receiveError = err.message ?: "Could not load TV files"
@@ -195,14 +222,10 @@ private fun ArcDropMobileApp(
         }
     }
 
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) stagedUris.addAll(uris)
-    }
-
     LaunchedEffect(autoScanTrigger) {
         if (autoScanTrigger > 0) {
-            tab = 1
-            forceOpenScanner = autoScanTrigger
+            tab = 0
+            scannerOpen = true
         }
     }
 
@@ -228,19 +251,13 @@ private fun ArcDropMobileApp(
             topBar = {
                 MobileTopBar(
                     state = state,
-                    onRefresh = { controller.triggerDiscovery() },
-                    onCycleTheme = {
-                        val next = when (state.themeMode) {
-                            AppThemeMode.DARK -> AppThemeMode.LIGHT
-                            AppThemeMode.LIGHT -> AppThemeMode.AMOLED
-                            AppThemeMode.AMOLED -> AppThemeMode.DARK
-                        }
-                        controller.setThemeMode(next)
-                    }
+                    onRefresh = { controller.triggerDiscovery() }
                 )
             },
             bottomBar = {
-                MobileBottomNav(selectedTab = tab, peerCount = state.peers.size, onSelect = { tab = it })
+                if (!scannerOpen) {
+                    MobileBottomNav(selectedTab = tab, peerCount = state.peers.size, onSelect = { tab = it })
+                }
             }
         ) { padding ->
             Box(
@@ -249,45 +266,108 @@ private fun ArcDropMobileApp(
                     .padding(padding)
                     .padding(horizontal = 16.dp)
             ) {
-                when (tab) {
-                    0 -> SendTab(
-                        state = state,
-                        stagedCount = stagedUris.size,
-                        onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-                        onClearStaged = { stagedUris.clear() },
-                        onClearTransfers = { controller.clearTransfers() },
-                        onCancelTransfer = { controller.cancelTransfer(it) },
-                        onCancelAll = { controller.cancelAllTransfers() },
-                        onRetryTransfer = { controller.retryTransfer(it) },
-                        onRetryAll = { controller.retryAllFailed() },
-                        onSendToPeer = { peer ->
-                            if (stagedUris.isNotEmpty()) {
-                                val toSend = stagedUris.toList()
-                                controller.sendUris(peer, toSend) { res ->
-                                    if (res.isSuccess) stagedUris.clear()
-                                }
-                            } else {
-                                filePicker.launch(arrayOf("*/*"))
-                            }
-                        },
-                        onOpenScan = {
-                            forceOpenScanner += 1
-                            tab = 1
-                        },
-                        onReceiveFromPeer = { peer -> loadFromTv(peer) }
-                    )
-                    1 -> PairTab(
+                if (scannerOpen) {
+                    ScanQrOverlay(
                         state = state,
                         controller = controller,
                         stagedUris = stagedUris,
-                        forceScanSignal = forceOpenScanner,
-                        onAutoSentNavigate = { tab = 0 }
+                        onClose = { scannerOpen = false }
                     )
-                    2 -> ActivityTab(state = state, controller = controller)
-                    3 -> SettingsTab(state = state, controller = controller)
+                } else {
+                    when (tab) {
+                        0 -> SendTab(
+                            state = state,
+                            stagedCount = stagedUris.size,
+                            onScanQr = { scannerOpen = true },
+                            onShowQr = { showQrModal = true },
+                            onClearStaged = { stagedUris.clear() },
+                            onClearTransfers = { controller.clearTransfers() },
+                            onCancelTransfer = { controller.cancelTransfer(it) },
+                            onCancelAll = { controller.cancelAllTransfers() },
+                            onRetryTransfer = { controller.retryTransfer(it) },
+                            onRetryAll = { controller.retryAllFailed() },
+                            onSendToPeer = { peer ->
+                                if (stagedUris.isNotEmpty()) {
+                                    val toSend = stagedUris.toList()
+                                    controller.sendUris(peer, toSend) { res ->
+                                        if (res.isSuccess) stagedUris.clear()
+                                    }
+                                } else {
+                                    pendingSendPeer = peer
+                                    filePicker.launch(arrayOf("*/*"))
+                                }
+                            },
+                            onTextToPeer = { peer ->
+                                textTargetPeer = peer
+                                textDraft = ""
+                            },
+                            onReceiveFromPeer = { peer -> loadFromTv(peer) }
+                        )
+                        1 -> HistoryTab(state = state, controller = controller)
+                        2 -> SettingsTab(state = state, controller = controller)
+                    }
                 }
             }
         }
+    }
+
+    // Show QR Modal
+    if (showQrModal) {
+        AlertDialog(
+            onDismissRequest = { showQrModal = false },
+            containerColor = ArcColors.SurfaceElevated,
+            title = { Text("Show QR Code", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    QrCodeCard(content = state.pairUri, size = 210.dp)
+                    Text("PIN ${state.pin}", color = ArcColors.Cyan, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 4.sp)
+                    Text("${state.host}:${state.port}", color = ArcColors.TextMuted, fontSize = 12.5.sp)
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showQrModal = false }) { Text("Close") }
+            }
+        )
+    }
+
+    // Send Text Modal (restored beside Send File)
+    textTargetPeer?.let { target ->
+        AlertDialog(
+            onDismissRequest = { textTargetPeer = null },
+            containerColor = ArcColors.SurfaceElevated,
+            title = { Text("Send Text to ${target.name}", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = textDraft,
+                    onValueChange = { textDraft = it },
+                    placeholder = { Text("Type text or paste a link…") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 3,
+                    colors = arcTextFieldColors()
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { textTargetPeer = null }) {
+                    Text("Cancel", color = ArcColors.TextMuted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = textDraft.isNotBlank(),
+                    onClick = {
+                        controller.sendClipboard(target, textDraft)
+                        textTargetPeer = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
+                ) {
+                    Text("Send Text", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 
     // Incoming file approval dialog
@@ -309,7 +389,7 @@ private fun ArcDropMobileApp(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { trust = !trust }) {
                         Checkbox(checked = trust, onCheckedChange = { trust = it })
-                        Text("Trust this device", color = ArcColors.TextMuted, fontSize = 13.sp)
+                        Text("Remember this device", color = ArcColors.TextMuted, fontSize = 13.sp)
                     }
                 }
             },
@@ -321,7 +401,7 @@ private fun ArcDropMobileApp(
             confirmButton = {
                 Button(
                     onClick = { controller.respondToPending(true, trust) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = ArcColors.Bg)
+                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
                 ) {
                     Text("Accept", fontWeight = FontWeight.Bold)
                 }
@@ -329,14 +409,14 @@ private fun ArcDropMobileApp(
         )
     }
 
-    // Receive from TV modal
+    // Receive from TV modal with real thumbnails & auto-listed TV files
     receivePeer?.let { tv ->
         AlertDialog(
             onDismissRequest = { receivePeer = null },
             containerColor = ArcColors.SurfaceElevated,
             title = {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Receive from ${tv.name}", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text("Receive from ${tv.name}", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     IconButton(onClick = { loadFromTv(tv) }) {
                         Icon(ArcIcons.Refresh, contentDescription = "Refresh", tint = ArcColors.Cyan)
                     }
@@ -348,12 +428,12 @@ private fun ArcDropMobileApp(
                         receiveLoading -> Text("Loading files from TV…", color = ArcColors.TextMuted, fontSize = 13.sp)
                         receiveError != null -> Text(receiveError ?: "Error", color = ArcColors.Danger, fontSize = 13.sp)
                         receiveFiles.isEmpty() -> Text(
-                            "No files ready on ${tv.name} yet. Open ArcDrop TV → Inbox → Add Files to Share.",
+                            "No files found on ${tv.name}. Allow storage access in ArcDrop TV Settings or tap Add Files.",
                             color = ArcColors.TextMuted,
                             fontSize = 13.sp
                         )
                         else -> {
-                            LazyColumn(modifier = Modifier.height(220.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            LazyColumn(modifier = Modifier.height(310.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(receiveFiles, key = { it.id }) { rf ->
                                     Row(
                                         modifier = Modifier
@@ -361,11 +441,18 @@ private fun ArcDropMobileApp(
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(ArcColors.Surface)
                                             .border(1.dp, ArcColors.Border, RoundedCornerShape(12.dp))
-                                            .padding(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
+                                        FileThumbnail(
+                                            fileName = rf.name,
+                                            mime = rf.mime,
+                                            remoteBytes = remoteThumbs[rf.id],
+                                            size = 42.dp
+                                        )
                                         Column(Modifier.weight(1f)) {
-                                            Text(rf.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(rf.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Text(NetUtils.formatBytes(rf.size), color = ArcColors.TextMuted, fontSize = 11.sp)
                                         }
                                         Button(
@@ -411,7 +498,7 @@ private fun ArcDropMobileApp(
 }
 
 @Composable
-private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit, onCycleTheme: () -> Unit) {
+private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -433,27 +520,15 @@ private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit, onCycleThem
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            IconButton(
-                onClick = onCycleTheme,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(ArcColors.Surface)
-                    .border(1.dp, ArcColors.Border, CircleShape)
-            ) {
-                Icon(ArcIcons.Sun, contentDescription = "Switch Theme", tint = ArcColors.Cyan)
-            }
-            IconButton(
-                onClick = onRefresh,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(ArcColors.Surface)
-                    .border(1.dp, ArcColors.Border, CircleShape)
-            ) {
-                Icon(ArcIcons.Refresh, contentDescription = "Scan Wi-Fi", tint = ArcColors.Cyan)
-            }
+        IconButton(
+            onClick = onRefresh,
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(ArcColors.Surface)
+                .border(1.dp, ArcColors.Border, CircleShape)
+        ) {
+            Icon(ArcIcons.Refresh, contentDescription = "Scan Wi-Fi", tint = ArcColors.Cyan)
         }
     }
 }
@@ -462,9 +537,8 @@ private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit, onCycleThem
 private fun MobileBottomNav(selectedTab: Int, peerCount: Int, onSelect: (Int) -> Unit) {
     val items = listOf(
         Triple(0, "Send", ArcIcons.Send),
-        Triple(1, "Scan QR", ArcIcons.QrScanner),
-        Triple(2, "Inbox", ArcIcons.History),
-        Triple(3, "Settings", ArcIcons.Settings)
+        Triple(1, "History", ArcIcons.History),
+        Triple(2, "Settings", ArcIcons.Settings)
     )
     Row(
         modifier = Modifier
@@ -484,7 +558,7 @@ private fun MobileBottomNav(selectedTab: Int, peerCount: Int, onSelect: (Int) ->
                     .clip(RoundedCornerShape(14.dp))
                     .background(if (active) ArcColors.Indigo.copy(alpha = 0.22f) else Color.Transparent)
                     .clickable { onSelect(idx) }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 22.dp, vertical = 7.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Icon(
@@ -509,7 +583,8 @@ private fun MobileBottomNav(selectedTab: Int, peerCount: Int, onSelect: (Int) ->
 private fun SendTab(
     state: ArcDropState,
     stagedCount: Int,
-    onPickFiles: () -> Unit,
+    onScanQr: () -> Unit,
+    onShowQr: () -> Unit,
     onClearStaged: () -> Unit,
     onClearTransfers: () -> Unit,
     onCancelTransfer: (String) -> Unit,
@@ -517,7 +592,7 @@ private fun SendTab(
     onRetryTransfer: (String) -> Unit,
     onRetryAll: () -> Unit,
     onSendToPeer: (PeerDevice) -> Unit,
-    onOpenScan: () -> Unit,
+    onTextToPeer: (PeerDevice) -> Unit,
     onReceiveFromPeer: (PeerDevice) -> Unit
 ) {
     var showAllTransfers by remember { mutableStateOf(false) }
@@ -529,11 +604,112 @@ private fun SendTab(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Show ALL active / failed / recent transfers with Cancel & Resend actions
+        // 1. Top Card: Scan QR (left) & Show QR (right)
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(ArcColors.SurfaceElevated, ArcColors.Surface)
+                        )
+                    )
+                    .border(1.dp, ArcColors.Indigo.copy(alpha = 0.38f), RoundedCornerShape(24.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ArcDropLogoMark(size = 44.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text("Ready to send", color = ArcColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (stagedCount > 0) "$stagedCount file${if (stagedCount == 1) "" else "s"} ready — tap a device or Scan QR"
+                            else "Scan a QR code or tap a nearby device below",
+                            color = ArcColors.TextMuted,
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (stagedCount > 0) {
+                        TextButton(onClick = onClearStaged) {
+                            Text("Clear", color = ArcColors.Danger, fontSize = 12.sp)
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = onScanQr,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
+                    ) {
+                        Icon(ArcIcons.QrScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Scan QR", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onShowQr,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(ArcIcons.QrCode, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Show QR", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // 2. Middle Section: NEARBY DEVICES
+        item {
+            Text(
+                "NEARBY DEVICES",
+                color = ArcColors.TextMuted,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        if (state.peers.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(ArcColors.Surface)
+                        .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
+                    Text("Searching local Wi-Fi…", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Open ArcDrop on your TV or computer, or tap Scan QR above.",
+                        color = ArcColors.TextMuted,
+                        fontSize = 12.5.sp
+                    )
+                }
+            }
+        } else {
+            items(state.peers, key = { it.id }) { peer ->
+                PeerRowCard(
+                    peer = peer,
+                    stagedCount = stagedCount,
+                    onSend = { onSendToPeer(peer) },
+                    onText = { onTextToPeer(peer) },
+                    onReceive = { onReceiveFromPeer(peer) }
+                )
+            }
+        }
+
+        // 3. Bottom Section (BELOW Nearby Devices): TRANSFERS progress, speed, Cancel & Resend
         if (state.transfers.isNotEmpty()) {
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -546,30 +722,13 @@ private fun SendTab(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (activeCount > 0) {
-                            Text(
-                                "Cancel All",
-                                color = ArcColors.Danger,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable { onCancelAll() }
-                            )
+                            Text("Cancel All", color = ArcColors.Danger, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { onCancelAll() })
                         }
                         if (failedCount > 0) {
-                            Text(
-                                "Resend All ($failedCount)",
-                                color = ArcColors.Cyan,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable { onRetryAll() }
-                            )
+                            Text("Resend All ($failedCount)", color = ArcColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { onRetryAll() })
                         }
                         if (state.transfers.any { it.status == "completed" }) {
-                            Text(
-                                "Clear",
-                                color = ArcColors.TextMuted,
-                                fontSize = 12.sp,
-                                modifier = Modifier.clickable { onClearTransfers() }
-                            )
+                            Text("Clear", color = ArcColors.TextMuted, fontSize = 12.sp, modifier = Modifier.clickable { onClearTransfers() })
                         }
                     }
                 }
@@ -597,107 +756,7 @@ private fun SendTab(
                 }
             }
         }
-
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(ArcColors.SurfaceElevated, ArcColors.Surface)
-                        )
-                    )
-                    .border(1.dp, ArcColors.Indigo.copy(alpha = 0.38f), RoundedCornerShape(24.dp))
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ArcDropLogoMark(size = 46.dp)
-                    Column(Modifier.weight(1f)) {
-                        Text("Ready to send", color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            if (stagedCount > 0) "$stagedCount file${if (stagedCount == 1) "" else "s"} selected — tap a device or scan QR"
-                            else "Pick photos, videos, or files to send fast over Wi-Fi",
-                            color = ArcColors.TextMuted,
-                            fontSize = 12.5.sp
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = onPickFiles,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = ArcColors.Bg)
-                    ) {
-                        Icon(ArcIcons.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (stagedCount > 0) "Add Files" else "Select Files", fontWeight = FontWeight.Bold)
-                    }
-                    if (stagedCount > 0) {
-                        OutlinedButton(onClick = onOpenScan, shape = RoundedCornerShape(14.dp)) {
-                            Icon(ArcIcons.QrScanner, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("Scan QR", color = ArcColors.TextPrimary)
-                        }
-                        OutlinedButton(onClick = onClearStaged, shape = RoundedCornerShape(14.dp)) {
-                            Text("Clear", color = ArcColors.TextMuted)
-                        }
-                    } else {
-                        OutlinedButton(onClick = onOpenScan, shape = RoundedCornerShape(14.dp)) {
-                            Icon(ArcIcons.QrScanner, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Scan QR", color = ArcColors.TextPrimary)
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Text(
-                "NEARBY DEVICES",
-                color = ArcColors.TextMuted,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-
-        if (state.peers.isEmpty()) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(ArcColors.Surface)
-                        .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
-                    Text("Searching local Wi-Fi…", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "Open ArcDrop on your TV or computer, or tap Scan QR to connect instantly.",
-                        color = ArcColors.TextMuted,
-                        fontSize = 12.5.sp
-                    )
-                }
-            }
-        } else {
-            items(state.peers, key = { it.id }) { peer ->
-                PeerRowCard(
-                    peer = peer,
-                    stagedCount = stagedCount,
-                    onSend = { onSendToPeer(peer) },
-                    onReceive = { onReceiveFromPeer(peer) }
-                )
-            }
-        }
-        item { Spacer(Modifier.height(12.dp)) }
+        item { Spacer(Modifier.height(14.dp)) }
     }
 }
 
@@ -727,15 +786,7 @@ private fun TransferSpeedCard(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(
-                t.fileName,
-                color = ArcColors.TextPrimary,
-                fontWeight = FontWeight.Bold,
-                fontSize = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Text(t.fileName, color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
             Box(
                 modifier = Modifier
@@ -756,14 +807,12 @@ private fun TransferSpeedCard(
                 )
             }
         }
-
         LinearProgressIndicator(
             progress = { t.progress.coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
             color = barColor,
             trackColor = ArcColors.Border
         )
-
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             val dir = if (t.direction == "send") "To" else "From"
             val bytesLabel = if (t.totalBytes > 0L) {
@@ -811,6 +860,7 @@ private fun PeerRowCard(
     peer: PeerDevice,
     stagedCount: Int,
     onSend: () -> Unit,
+    onText: () -> Unit,
     onReceive: () -> Unit
 ) {
     val icon: ImageVector = when (peer.type) {
@@ -838,60 +888,52 @@ private fun PeerRowCard(
                 Icon(icon, contentDescription = null, tint = if (peer.type == DeviceType.TV) ArcColors.Violet else ArcColors.Cyan)
             }
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(peer.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (peer.trusted) {
-                        Icon(ArcIcons.CheckCircle, contentDescription = "Connected", tint = ArcColors.Success, modifier = Modifier.size(15.dp))
-                    }
-                }
+                Text(peer.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("${peer.type.wire.uppercase()} • ${peer.host}:${peer.port}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = onSend,
-                modifier = Modifier.weight(1f).height(46.dp),
+                modifier = Modifier.weight(1.3f).height(44.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
             ) {
                 Icon(ArcIcons.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    if (stagedCount > 1) "Send ($stagedCount)" else "Send File",
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                )
+                Spacer(Modifier.width(5.dp))
+                Text(if (stagedCount > 1) "Send ($stagedCount)" else "Send File", fontWeight = FontWeight.Bold, maxLines = 1, fontSize = 13.sp)
             }
             if (peer.type == DeviceType.TV) {
                 OutlinedButton(
                     onClick = onReceive,
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    modifier = Modifier.weight(1f).height(44.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(ArcIcons.Download, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Receive", color = ArcColors.Cyan, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text("Receive", color = ArcColors.Cyan, fontWeight = FontWeight.Bold, maxLines = 1, fontSize = 12.5.sp)
                 }
+            }
+            OutlinedButton(
+                onClick = onText,
+                modifier = Modifier.weight(if (peer.type == DeviceType.TV) 0.72f else 0.9f).height(44.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Text", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, fontSize = 12.5.sp)
             }
         }
     }
 }
 
 @Composable
-private fun PairTab(
+private fun ScanQrOverlay(
     state: ArcDropState,
     controller: ArcDropController,
     stagedUris: MutableList<Uri>,
-    forceScanSignal: Int,
-    onAutoSentNavigate: () -> Unit
+    onClose: () -> Unit
 ) {
     val context = LocalContext.current
-    var showMyQr by remember { mutableStateOf(false) }
     var isPairing by remember { mutableStateOf(false) }
     var hasCamera by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        )
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasCamera = granted
@@ -900,156 +942,81 @@ private fun PairTab(
     var port by remember { mutableStateOf("45820") }
     var pin by remember { mutableStateOf("") }
 
-    // Immediately request camera permission when Share Sheet opens Scan QR
-    LaunchedEffect(forceScanSignal) {
-        if (forceScanSignal > 0) {
-            showMyQr = false
-            if (!hasCamera) {
-                permLauncher.launch(Manifest.permission.CAMERA)
-            }
-        }
+    LaunchedEffect(Unit) {
+        if (!hasCamera) permLauncher.launch(Manifest.permission.CAMERA)
     }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
-        if (stagedUris.isNotEmpty() && !showMyQr) {
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(ArcColors.Cyan.copy(alpha = 0.14f))
-                        .border(1.dp, ArcColors.Cyan.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(ArcIcons.Upload, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(18.dp))
-                    Text(
-                        "${stagedUris.size} file${if (stagedUris.size == 1) "" else "s"} ready — scan QR to connect & send instantly",
-                        color = ArcColors.TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                    onClick = { showMyQr = false },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (!showMyQr) ArcColors.Cyan else ArcColors.Surface,
-                        contentColor = if (!showMyQr) ArcColors.Bg else ArcColors.TextPrimary
-                    )
-                ) {
-                    Icon(ArcIcons.QrScanner, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Scan QR", fontWeight = FontWeight.Bold)
-                }
-                Button(
-                    onClick = { showMyQr = true },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (showMyQr) ArcColors.Cyan else ArcColors.Surface,
-                        contentColor = if (showMyQr) ArcColors.Bg else ArcColors.TextPrimary
-                    )
-                ) {
-                    Icon(ArcIcons.QrCode, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("My QR", fontWeight = FontWeight.Bold)
-                }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (stagedUris.isNotEmpty()) "Scan QR to send ${stagedUris.size} file(s)" else "Scan Device QR",
+                    color = ArcColors.TextPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                TextButton(onClick = onClose) { Text("Back", color = ArcColors.Cyan, fontWeight = FontWeight.Bold) }
             }
         }
-
-        if (showMyQr) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(ArcColors.Surface)
-                        .border(1.dp, ArcColors.Border, RoundedCornerShape(24.dp))
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    QrCodeCard(content = state.pairUri, size = 220.dp)
-                    Text("PIN ${state.pin}", color = ArcColors.Cyan, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 4.sp)
-                    Text("${state.host}:${state.port}", color = ArcColors.TextMuted, fontSize = 13.sp)
-                }
-            }
-        } else {
-            item {
-                if (hasCamera) {
-                    QrScannerView(
-                        modifier = Modifier.fillMaxWidth().height(300.dp),
-                        scanningEnabled = !isPairing,
-                        onQrDetected = { raw ->
-                            if (isPairing) return@QrScannerView
-                            val parsed = NetUtils.parsePairUri(raw) ?: return@QrScannerView
-                            host = parsed.host
-                            port = parsed.port.toString()
-                            pin = parsed.pin
-                            isPairing = true
-                            controller.pairByUriOrManual(parsed.host, parsed.port, parsed.pin) { res ->
-                                isPairing = false
-                                res.onSuccess { peer ->
-                                    if (stagedUris.isNotEmpty()) {
-                                        val toSend = stagedUris.toList()
-                                        onAutoSentNavigate()
-                                        controller.sendUris(peer, toSend) { sendRes ->
-                                            if (sendRes.isSuccess) stagedUris.clear()
-                                        }
-                                    } else {
-                                        onAutoSentNavigate()
-                                    }
+        item {
+            if (hasCamera) {
+                QrScannerView(
+                    modifier = Modifier.fillMaxWidth().height(300.dp),
+                    scanningEnabled = !isPairing,
+                    onQrDetected = { raw ->
+                        if (isPairing) return@QrScannerView
+                        val parsed = NetUtils.parsePairUri(raw) ?: return@QrScannerView
+                        host = parsed.host
+                        port = parsed.port.toString()
+                        pin = parsed.pin
+                        isPairing = true
+                        controller.pairByUriOrManual(parsed.host, parsed.port, parsed.pin) { res ->
+                            isPairing = false
+                            res.onSuccess { peer ->
+                                onClose()
+                                if (stagedUris.isNotEmpty()) {
+                                    val toSend = stagedUris.toList()
+                                    controller.sendUris(peer, toSend) { sr -> if (sr.isSuccess) stagedUris.clear() }
                                 }
                             }
                         }
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(ArcColors.Surface)
-                            .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text("Allow camera to scan the TV or PC QR code", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
-                        Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
-                            Text("Enable Camera Scanner")
-                        }
                     }
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(ArcColors.Surface)
+                        .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Allow camera to scan the TV or PC QR code", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                    Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) { Text("Enable Camera") }
                 }
             }
+        }
 
-            // Show nearby devices right under the scanner for 1-tap instant send
-            if (stagedUris.isNotEmpty() && state.peers.isNotEmpty()) {
-                item {
-                    Text("OR TAP A NEARBY DEVICE", color = ArcColors.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                }
-                items(state.peers, key = { "quick-${it.id}" }) { peer ->
-                    Button(
-                        onClick = {
-                            val toSend = stagedUris.toList()
-                            onAutoSentNavigate()
-                            controller.sendUris(peer, toSend) { res ->
-                                if (res.isSuccess) stagedUris.clear()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
-                    ) {
-                        Icon(ArcIcons.Send, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Send File to ${peer.name}", fontWeight = FontWeight.Bold)
-                    }
+        if (stagedUris.isNotEmpty() && state.peers.isNotEmpty()) {
+            item {
+                Text("OR TAP A NEARBY DEVICE", color = ArcColors.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            }
+            items(state.peers, key = { "quick-${it.id}" }) { peer ->
+                Button(
+                    onClick = {
+                        val toSend = stagedUris.toList()
+                        onClose()
+                        controller.sendUris(peer, toSend) { sr -> if (sr.isSuccess) stagedUris.clear() }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
+                ) {
+                    Icon(ArcIcons.Send, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Send File to ${peer.name}", fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1065,10 +1032,10 @@ private fun PairTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("Connect by IP & PIN", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold)
-                OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP Address (e.g. 192.168.1.42)") }, modifier = Modifier.fillMaxWidth(), singleLine = true, colors = arcTextFieldColors())
+                OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP Address") }, modifier = Modifier.fillMaxWidth(), singleLine = true, colors = arcTextFieldColors())
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") }, modifier = Modifier.weight(1f), singleLine = true, colors = arcTextFieldColors())
-                    OutlinedTextField(value = pin, onValueChange = { pin = it.take(4) }, label = { Text("4-digit PIN") }, modifier = Modifier.weight(1f), singleLine = true, colors = arcTextFieldColors())
+                    OutlinedTextField(value = pin, onValueChange = { pin = it.take(4) }, label = { Text("PIN") }, modifier = Modifier.weight(1f), singleLine = true, colors = arcTextFieldColors())
                 }
                 Button(
                     onClick = {
@@ -1076,12 +1043,10 @@ private fun PairTab(
                         controller.pairByUriOrManual(host, port.toIntOrNull() ?: 45820, pin) { res ->
                             isPairing = false
                             res.onSuccess { peer ->
+                                onClose()
                                 if (stagedUris.isNotEmpty()) {
                                     val toSend = stagedUris.toList()
-                                    onAutoSentNavigate()
                                     controller.sendUris(peer, toSend) { sr -> if (sr.isSuccess) stagedUris.clear() }
-                                } else {
-                                    onAutoSentNavigate()
                                 }
                             }
                         }
@@ -1090,118 +1055,79 @@ private fun PairTab(
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
                 ) {
-                    Text(
-                        if (isPairing) "Connecting…" else if (stagedUris.isNotEmpty()) "Connect & Send File" else "Connect Device",
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text(if (isPairing) "Connecting…" else "Connect", fontWeight = FontWeight.Bold)
                 }
             }
         }
-        item { Spacer(Modifier.height(12.dp)) }
+        item { Spacer(Modifier.height(14.dp)) }
     }
 }
 
 @Composable
-private fun ActivityTab(state: ArcDropState, controller: ArcDropController) {
+private fun HistoryTab(state: ArcDropState, controller: ArcDropController) {
     val context = LocalContext.current
-    var mode by remember { mutableIntStateOf(0) } // 0 inbox, 1 history
-    var histFilter by remember { mutableIntStateOf(0) } // 0 all, 1 sent, 2 received
+    var histFilter by remember { mutableIntStateOf(0) } // 0 All, 1 Sent, 2 Received
+    val filtered = state.history.filter {
+        when (histFilter) {
+            1 -> it.direction == "send"
+            2 -> it.direction == "receive"
+            else -> true
+        }
+    }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Inbox (${state.inbox.size})", "History (${state.history.size})").forEachIndexed { i, title ->
-                    Surface(
-                        color = if (mode == i) ArcColors.Indigo.copy(alpha = 0.28f) else ArcColors.Surface,
-                        shape = RoundedCornerShape(99.dp),
-                        modifier = Modifier.clickable { mode = i }.border(1.dp, if (mode == i) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(99.dp))
-                    ) {
-                        Text(title, color = if (mode == i) ArcColors.Cyan else ArcColors.TextMuted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("All", "Sent", "Received").forEachIndexed { idx, lbl ->
+                        Surface(
+                            color = if (histFilter == idx) ArcColors.Cyan.copy(alpha = 0.2f) else ArcColors.Surface,
+                            shape = RoundedCornerShape(99.dp),
+                            modifier = Modifier.clickable { histFilter = idx }.border(1.dp, if (histFilter == idx) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(99.dp))
+                        ) {
+                            Text(lbl, color = if (histFilter == idx) ArcColors.Cyan else ArcColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp))
+                        }
+                    }
+                }
+                if (state.history.isNotEmpty()) {
+                    TextButton(onClick = { controller.clearHistory() }) {
+                        Text("Clear", color = ArcColors.Danger, fontSize = 12.sp)
                     }
                 }
             }
         }
 
-        when (mode) {
-            0 -> {
-                if (state.inbox.isEmpty()) {
-                    item { EmptyCard("No received files yet", "Files sent from your PC or TV appear here.") }
-                } else {
-                    items(state.inbox, key = { it.id }) { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(ArcColors.Surface)
-                                .border(1.dp, ArcColors.Border, RoundedCornerShape(16.dp))
-                                .clickable { openPathOrUri(context, item.path, item.mime) }
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(item.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${NetUtils.formatBytes(item.size)} • From ${item.fromName}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
-                            }
-                            Icon(ArcIcons.OpenInNew, contentDescription = "Open", tint = ArcColors.Cyan)
+        if (filtered.isEmpty()) {
+            item { EmptyCard("No history yet", "Sent and received files appear here.") }
+        } else {
+            items(filtered, key = { it.id }) { h ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ArcColors.Surface)
+                        .border(1.dp, ArcColors.Border, RoundedCornerShape(16.dp))
+                        .clickable { if (h.path.isNotBlank()) openPathOrUri(context, h.path, h.mime) }
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FileThumbnail(fileName = h.fileName, mime = h.mime, localPath = h.path, size = 44.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(h.fileName, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${if (h.direction == "send") "SENT" else "RECEIVED"} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}",
+                            color = if (h.status == "completed") ArcColors.TextMuted else ArcColors.Danger,
+                            fontSize = 11.sp
+                        )
+                    }
+                    if (h.path.isNotBlank()) {
+                        IconButton(onClick = { openPathOrUri(context, h.path, h.mime) }) {
+                            Icon(ArcIcons.OpenInNew, contentDescription = "Open", tint = ArcColors.Cyan, modifier = Modifier.size(18.dp))
                         }
                     }
-                }
-            }
-            1 -> {
-                item {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("All", "Sent", "Received").forEachIndexed { idx, lbl ->
-                                Surface(
-                                    color = if (histFilter == idx) ArcColors.Cyan.copy(alpha = 0.2f) else ArcColors.Surface,
-                                    shape = RoundedCornerShape(99.dp),
-                                    modifier = Modifier.clickable { histFilter = idx }.border(1.dp, if (histFilter == idx) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(99.dp))
-                                ) {
-                                    Text(lbl, color = if (histFilter == idx) ArcColors.Cyan else ArcColors.TextMuted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
-                                }
-                            }
-                        }
-                        if (state.history.isNotEmpty()) {
-                            TextButton(onClick = { controller.clearHistory() }) {
-                                Text("Clear", color = ArcColors.Danger, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                }
-                val filtered = state.history.filter {
-                    when (histFilter) {
-                        1 -> it.direction == "send"
-                        2 -> it.direction == "receive"
-                        else -> true
-                    }
-                }
-                if (filtered.isEmpty()) {
-                    item { EmptyCard("No history yet", "Sent, received, and cancelled transfers appear here.") }
-                } else {
-                    items(filtered, key = { it.id }) { h ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(ArcColors.Surface)
-                                .border(1.dp, ArcColors.Border, RoundedCornerShape(14.dp))
-                                .clickable { if (h.path.isNotBlank()) openPathOrUri(context, h.path, h.mime) }
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(h.fileName, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${h.direction.uppercase()} • ${h.status.uppercase()} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}", color = if (h.status == "completed") ArcColors.TextMuted else ArcColors.Danger, fontSize = 11.sp)
-                            }
-                            if (h.path.isNotBlank() && h.direction == "receive" && h.status == "completed") {
-                                IconButton(onClick = { openPathOrUri(context, h.path, h.mime) }) {
-                                    Icon(ArcIcons.OpenInNew, contentDescription = "Open", tint = ArcColors.Cyan, modifier = Modifier.size(18.dp))
-                                }
-                            }
-                            IconButton(onClick = { controller.deleteHistoryEntry(h.id) }) {
-                                Icon(ArcIcons.Delete, contentDescription = "Delete", tint = ArcColors.TextMuted, modifier = Modifier.size(18.dp))
-                            }
-                        }
+                    IconButton(onClick = { controller.deleteHistoryEntry(h.id) }) {
+                        Icon(ArcIcons.Delete, contentDescription = "Delete", tint = ArcColors.TextMuted, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -1213,6 +1139,9 @@ private fun ActivityTab(state: ArcDropState, controller: ArcDropController) {
 @Composable
 private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
     var nameDraft by remember(state.deviceName) { mutableStateOf(state.deviceName) }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) controller.setCustomDownloadTree(treeUri)
+    }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
         item {
@@ -1283,20 +1212,13 @@ private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
                     }
                     Switch(checked = state.autoAccept, onCheckedChange = { controller.setAutoAccept(it) })
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column {
-                        Text("Pairing PIN: ${state.pin}", color = ArcColors.Cyan, fontWeight = FontWeight.Bold)
-                        Text("Fingerprint: ${state.fingerprint}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
-                    }
-                    OutlinedButton(onClick = { controller.rotatePin() }) { Text("Rotate") }
+                Column {
+                    Text("Pairing PIN: ${state.pin}", color = ArcColors.Cyan, fontWeight = FontWeight.Bold)
+                    Text("Fingerprint: ${state.fingerprint}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
                 }
             }
         }
         item {
-            val isPublic = state.downloadDir.contains("/Download/ArcDrop") && !state.downloadDir.contains("/Android/data/")
-            val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
-                if (treeUri != null) controller.setCustomDownloadTree(treeUri)
-            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1308,63 +1230,18 @@ private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
             ) {
                 Text("Download Folder", color = ArcColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Text(state.downloadDir, color = ArcColors.TextPrimary, fontSize = 12.sp)
+                Text("Files are saved inside an ArcDrop subfolder automatically.", color = ArcColors.TextMuted, fontSize = 11.sp)
                 Button(
                     onClick = { folderPicker.launch(null) },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
                 ) {
-                    Text("Choose Custom Folder", fontWeight = FontWeight.Bold)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = { controller.setDownloadDir(false) },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (!isPublic) ArcColors.Cyan else ArcColors.SurfaceElevated,
-                            contentColor = if (!isPublic) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else ArcColors.TextPrimary
-                        )
-                    ) { Text("App Folder", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-                    Button(
-                        onClick = { controller.setDownloadDir(true) },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isPublic) ArcColors.Cyan else ArcColors.SurfaceElevated,
-                            contentColor = if (isPublic) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else ArcColors.TextPrimary
-                        )
-                    ) { Text("Public Downloads", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+                    Text("Choose Folder", fontWeight = FontWeight.Bold)
                 }
             }
         }
-        item {
-            Text("TRUSTED DEVICES", color = ArcColors.TextMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-        }
-        if (state.trustedDevices.isEmpty()) {
-            item { EmptyCard("No trusted devices", "Scan a QR code to connect once for instant sends.") }
-        } else {
-            items(state.trustedDevices, key = { it.id }) { dev ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(ArcColors.Surface)
-                        .border(1.dp, ArcColors.Border, RoundedCornerShape(16.dp))
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(dev.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
-                        Text("${dev.type.uppercase()} • ${dev.fingerprint}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
-                    }
-                    IconButton(onClick = { controller.removeTrusted(dev.id) }) {
-                        Icon(ArcIcons.Delete, contentDescription = "Revoke", tint = ArcColors.Danger)
-                    }
-                }
-            }
-        }
-        item { Spacer(Modifier.height(12.dp)) }
+        item { Spacer(Modifier.height(14.dp)) }
     }
 }
 
