@@ -151,12 +151,13 @@ class ArcDropController(
                     DocumentsContract.createDocument(appContext.contentResolver, parentDoc, mime, safe)
                 }.getOrNull()
                 if (created != null) {
-                    val os = appContext.contentResolver.openOutputStream(created)
+                    val os: java.io.OutputStream? = appContext.contentResolver.openOutputStream(created)
                     if (os != null) {
+                        val nonNullOs: java.io.OutputStream = os
                         return object : ArcDropServer.UploadDestination {
-                            override val savedName = safe
-                            override val savedPath = created.toString()
-                            override val outputStream = os
+                            override val savedName: String = safe
+                            override val savedPath: String = created.toString()
+                            override val outputStream: java.io.OutputStream = nonNullOs
                             override fun commit() {}
                             override fun abort() {
                                 runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, created) }
