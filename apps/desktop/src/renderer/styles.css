@@ -34,16 +34,50 @@
   --grad: linear-gradient(135deg, #0284C7 0%, #4F46E5 55%, #7C3AED 100%);
 }
 
-[data-theme="light"] .titlebar { background: rgba(244, 246, 251, 0.85); }
-[data-theme="light"] .sidebar { background: rgba(255, 255, 255, 0.68); }
-[data-theme="light"] .drop-zone { background: linear-gradient(135deg, rgba(255,255,255,0.95), rgba(233,242,255,0.85)); }
+[data-theme="light"] .titlebar { background: rgba(244, 246, 251, 0.90); }
+[data-theme="light"] .sidebar { background: rgba(255, 255, 255, 0.80); }
+[data-theme="light"] .drop-zone { background: linear-gradient(135deg, rgba(255,255,255,0.96), rgba(233,242,255,0.88)); }
 [data-theme="light"] .drop-ring { background: #0F172A; }
-[data-theme="light"] .modal-card { background: #FFFFFF; }
+[data-theme="light"] .modal-backdrop { background: rgba(15, 23, 42, 0.42); }
+[data-theme="light"] .modal-card { background: #FFFFFF; box-shadow: 0 24px 56px rgba(15, 23, 42, 0.22); }
 [data-theme="light"] textarea,
 [data-theme="light"] .text-input,
-[data-theme="light"] .select-input { background: #FFFFFF; }
+[data-theme="light"] .select-input { background: #FFFFFF; color: #0F172A; border-color: rgba(15, 23, 42, 0.18); }
 [data-theme="light"] .ambient { opacity: 0.10; }
-[data-theme="light"] .toast { background: #FFFFFF; }
+[data-theme="light"] .toast { background: #FFFFFF; color: #0F172A; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16); }
+[data-theme="light"] .btn-secondary {
+  background: #FFFFFF;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0F172A;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+[data-theme="light"] .btn-secondary:hover {
+  background: #F1F5F9;
+  border-color: rgba(79, 70, 229, 0.38);
+}
+[data-theme="light"] .btn-ghost {
+  background: #F1F5F9;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #0F172A;
+}
+[data-theme="light"] .btn-ghost:hover {
+  background: #E2E8F0;
+  border-color: rgba(15, 23, 42, 0.28);
+  color: #0F172A;
+}
+[data-theme="light"] .status-pill { background: #FFFFFF; color: #334155; }
+[data-theme="light"] .icon-btn:hover { background: rgba(15, 23, 42, 0.07); color: #0F172A; }
+[data-theme="light"] .win-btn:hover { background: rgba(15, 23, 42, 0.08); color: #0F172A; }
+[data-theme="light"] .nav-item:hover { background: rgba(15, 23, 42, 0.05); color: #0F172A; }
+[data-theme="light"] .empty-state { background: rgba(255, 255, 255, 0.72); border-color: rgba(15, 23, 42, 0.18); }
+[data-theme="light"] .file-pill { background: #FFFFFF; border-color: rgba(15, 23, 42, 0.16); color: #0F172A; }
+[data-theme="light"] .incoming-file-row { background: #F8FAFC; border-color: rgba(15, 23, 42, 0.12); }
+[data-theme="light"] .theme-group { background: rgba(15, 23, 42, 0.06); }
+[data-theme="light"] .switch .slider { background: rgba(15, 23, 42, 0.22); }
+[data-theme="light"] .pin-chip { background: rgba(79, 70, 229, 0.10); border-color: rgba(79, 70, 229, 0.30); }
+[data-theme="light"] .progress-track { background: rgba(15, 23, 42, 0.10); }
+[data-theme="light"] .dir-badge.in { background: rgba(5, 150, 105, 0.12); color: #047857; }
+[data-theme="light"] .dir-badge.out { background: rgba(2, 132, 199, 0.12); color: #0369A1; }
 
 [data-theme="amoled"] {
   --bg: #000000;

@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('arcdrop', {
   openFolder: (dirPath) => ipcRenderer.invoke('arcdrop:open-folder', dirPath),
   revealFile: (filePath) => ipcRenderer.invoke('arcdrop:reveal-file', filePath),
   openFile: (filePath) => ipcRenderer.invoke('arcdrop:open-file', filePath),
+  getThumb: (filePath) => ipcRenderer.invoke('arcdrop:get-thumb', filePath),
   openUrl: (url) => ipcRenderer.invoke('arcdrop:open-url', url),
   copyText: (text) => ipcRenderer.invoke('arcdrop:copy-text', text),
   winControl: (action) => ipcRenderer.invoke('arcdrop:win-control', action),

@@ -55,6 +55,7 @@ function createBridge() {
     openFolder: (dirPath) => post('open-folder', { dirPath }),
     revealFile: (filePath) => post('open-folder', { dirPath: filePath }),
     openFile: () => {},
+    getThumb: async () => '',
     openUrl: (url) => window.open(url, '_blank', 'noopener'),
     copyText: (text) => navigator.clipboard?.writeText(text),
     winControl: () => {},
@@ -74,6 +75,8 @@ let receiveFilter = 'All';
 let activeTextPeerId = null;
 let showAllTransfers = false;
 let historyFilter = 'all';
+const historyThumbCache = new Map();
+const historyThumbPending = new Set();
 
 function fileCategoryOf(name, mime = '') {
   const ext = String(name || '').split('.').pop().toLowerCase();
@@ -114,22 +117,71 @@ function formatEta(remainingBytes, speedBps) {
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m left`;
 }
 
-function fileThumbHtml(name, mime = '', thumbUrl = '') {
+function fileThumbHtml(name, mime = '', thumbUrl = '', filePath = '') {
   const ext = String(name || '').split('.').pop().toLowerCase();
   let label = 'FILE';
   let color = '#6366F1';
-  if (/^image\//.test(mime) || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].includes(ext)) { label = 'IMG'; color = '#06B6D4'; }
-  else if (/^video\//.test(mime) || ['mp4', 'mkv', 'mov', 'avi', 'webm'].includes(ext)) { label = 'VID'; color = '#8B5CF6'; }
+  if (/^image\//.test(mime) || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'bmp'].includes(ext)) { label = 'IMG'; color = '#06B6D4'; }
+  else if (/^video\//.test(mime) || ['mp4', 'mkv', 'mov', 'avi', 'webm', '3gp', 'm4v'].includes(ext)) { label = 'VID'; color = '#8B5CF6'; }
   else if (/^audio\//.test(mime) || ['mp3', 'wav', 'm4a', 'flac', 'ogg'].includes(ext)) { label = 'AUD'; color = '#EC4899'; }
   else if (ext === 'pdf' || mime === 'application/pdf') { label = 'PDF'; color = '#F43F5E'; }
   else if (['doc', 'docx', 'txt', 'md'].includes(ext)) { label = 'DOC'; color = '#3B82F6'; }
   else if (['xls', 'xlsx', 'csv'].includes(ext)) { label = 'XLS'; color = '#10B981'; }
   else if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) { label = 'ZIP'; color = '#F59E0B'; }
   else if (ext === 'apk') { label = 'APK'; color = '#22C55E'; }
+  const dataAttr = filePath ? ` data-thumb-path="${escapeHtml(filePath)}" data-thumb-label="${label}" data-thumb-color="${color}"` : '';
   if (thumbUrl) {
-    return `<div style="width:40px;height:40px;border-radius:10px;overflow:hidden;flex-shrink:0;border:1px solid ${color}66;background:${color}22"><img src="${escapeHtml(thumbUrl)}" alt="" style="width:100%;height:100%;object-fit:cover" /></div>`;
+    const corner = label === 'VID'
+      ? `<span style="position:absolute;right:2px;bottom:2px;background:rgba(0,0,0,0.72);color:#fff;font-size:7px;font-weight:800;padding:1px 3px;border-radius:4px;line-height:1">▶</span>`
+      : label === 'PDF'
+        ? `<span style="position:absolute;right:2px;bottom:2px;background:rgba(0,0,0,0.72);color:#FF8A9B;font-size:7px;font-weight:800;padding:1px 3px;border-radius:4px;line-height:1">PDF</span>`
+        : '';
+    return `<div${dataAttr} style="position:relative;width:44px;height:44px;border-radius:10px;overflow:hidden;flex-shrink:0;border:1px solid ${color}66;background:${color}22"><img src="${escapeHtml(thumbUrl)}" alt="" style="width:100%;height:100%;object-fit:cover;display:block" />${corner}</div>`;
   }
-  return `<div style="width:40px;height:40px;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:10.5px;font-weight:800;color:${color};background:${color}22;border:1px solid ${color}55">${label}</div>`;
+  return `<div${dataAttr} style="position:relative;width:44px;height:44px;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:10.5px;font-weight:800;color:${color};background:${color}22;border:1px solid ${color}55;overflow:hidden">${label}</div>`;
+}
+
+function hydrateHistoryThumbs() {
+  if (!api.isElectron || typeof api.getThumb !== 'function') return;
+  $('historyList').querySelectorAll('[data-thumb-path]').forEach((box) => {
+    const fp = box.getAttribute('data-thumb-path');
+    if (!fp || historyThumbCache.has(fp) || historyThumbPending.has(fp)) return;
+    historyThumbPending.add(fp);
+    api.getThumb(fp).then((url) => {
+      historyThumbPending.delete(fp);
+      historyThumbCache.set(fp, url || '');
+      if (!url) return;
+      document.querySelectorAll('#historyList [data-thumb-path]').forEach((el) => {
+        if (el.getAttribute('data-thumb-path') !== fp) return;
+        const lbl = el.getAttribute('data-thumb-label') || 'FILE';
+        const clr = el.getAttribute('data-thumb-color') || '#6366F1';
+        el.style.borderColor = `${clr}66`;
+        el.style.background = `${clr}22`;
+        const img = document.createElement('img');
+        img.src = url;
+        img.alt = '';
+        img.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block';
+        img.addEventListener('error', () => {
+          el.textContent = lbl;
+          el.style.display = 'flex';
+          el.style.alignItems = 'center';
+          el.style.justifyContent = 'center';
+          el.style.color = clr;
+        });
+        el.textContent = '';
+        el.appendChild(img);
+        if (lbl === 'VID' || lbl === 'PDF') {
+          const badge = document.createElement('span');
+          badge.textContent = lbl === 'VID' ? '▶' : 'PDF';
+          badge.style.cssText = `position:absolute;right:2px;bottom:2px;background:rgba(0,0,0,0.72);color:${lbl === 'VID' ? '#fff' : '#FF8A9B'};font-size:7px;font-weight:800;padding:1px 3px;border-radius:4px;line-height:1`;
+          el.appendChild(badge);
+        }
+      });
+    }).catch(() => {
+      historyThumbPending.delete(fp);
+      historyThumbCache.set(fp, '');
+    });
+  });
 }
 
 function escapeHtml(str) {
@@ -422,11 +474,13 @@ function render(snapshot) {
   $('historyList').innerHTML = filteredHistory.length === 0
     ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent, received, and stopped files appear here with Open and Folder buttons.</p></div>`
     : filteredHistory.map((h) => {
-      const isImg = fileCategoryOf(h.fileName, h.mime || '') === 'Images';
-      const thumbUrl = (api.isElectron && isImg && h.path) ? localPathToFileUrl(h.path) : '';
+      const cat = fileCategoryOf(h.fileName, h.mime || '');
+      const wantsThumb = api.isElectron && h.path && (cat === 'Images' || cat === 'Videos' || cat === 'PDF');
+      const cached = wantsThumb && historyThumbCache.has(h.path) ? historyThumbCache.get(h.path) : '';
+      const initialUrl = cached || (wantsThumb && cat === 'Images' && !historyThumbCache.has(h.path) ? localPathToFileUrl(h.path) : '');
       return `
       <div class="list-row">
-        ${fileThumbHtml(h.fileName, h.mime || '', thumbUrl)}
+        ${fileThumbHtml(h.fileName, h.mime || '', initialUrl, wantsThumb ? h.path : '')}
         <span class="dir-badge ${h.direction === 'send' ? 'out' : 'in'}">${h.direction === 'send' ? 'SENT' : 'RECV'}</span>
         <div class="list-main">
           <div class="list-title">${escapeHtml(h.fileName)}</div>
@@ -446,15 +500,18 @@ function render(snapshot) {
     img.addEventListener('error', () => {
       const box = img.parentElement;
       if (!box) return;
+      const lbl = box.getAttribute('data-thumb-label') || 'IMG';
+      const clr = box.getAttribute('data-thumb-color') || '#06B6D4';
       box.style.display = 'flex';
       box.style.alignItems = 'center';
       box.style.justifyContent = 'center';
       box.style.fontSize = '10.5px';
       box.style.fontWeight = '800';
-      box.style.color = '#06B6D4';
-      box.textContent = 'IMG';
+      box.style.color = clr;
+      box.textContent = lbl;
     });
   });
+  hydrateHistoryThumbs();
 
   // Pending incoming prompt
   if (pendingRequests.length > 0) {

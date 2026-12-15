@@ -931,10 +931,55 @@ private fun SendTab(
             }
         }
 
-        // 2. Top-priority Section (ABOVE Nearby Devices): TRANSFERS progress, queue, speed, View All, Cancel & Resend
+        // 2. Section: NEARBY DEVICES (always above TRANSFERS)
+        item {
+            Text(
+                "NEARBY DEVICES",
+                color = ArcColors.TextMuted,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        if (state.peers.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(ArcColors.Surface)
+                        .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
+                    Text("Searching local Wi-Fi…", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Open ArcDrop on your TV or computer, or tap Scan QR above.",
+                        color = ArcColors.TextMuted,
+                        fontSize = 12.5.sp
+                    )
+                }
+            }
+        } else {
+            items(state.peers, key = { it.id }) { peer ->
+                PeerRowCard(
+                    peer = peer,
+                    stagedCount = stagedCount,
+                    onSend = { onSendToPeer(peer) },
+                    onText = { onTextToPeer(peer) },
+                    onReceive = { onReceiveFromPeer(peer) }
+                )
+            }
+        }
+
+        // 3. Section (BELOW Nearby Devices): TRANSFERS progress, queue, speed, View All, Cancel & Resend
         if (state.transfers.isNotEmpty()) {
             item {
-                Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1004,51 +1049,6 @@ private fun SendTab(
                         )
                     }
                 }
-            }
-        }
-
-        // 3. Section: NEARBY DEVICES
-        item {
-            Text(
-                "NEARBY DEVICES",
-                color = ArcColors.TextMuted,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp,
-                modifier = Modifier.padding(top = 6.dp)
-            )
-        }
-
-        if (state.peers.isEmpty()) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(ArcColors.Surface)
-                        .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
-                    Text("Searching local Wi-Fi…", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "Open ArcDrop on your TV or computer, or tap Scan QR above.",
-                        color = ArcColors.TextMuted,
-                        fontSize = 12.5.sp
-                    )
-                }
-            }
-        } else {
-            items(state.peers, key = { it.id }) { peer ->
-                PeerRowCard(
-                    peer = peer,
-                    stagedCount = stagedCount,
-                    onSend = { onSendToPeer(peer) },
-                    onText = { onTextToPeer(peer) },
-                    onReceive = { onReceiveFromPeer(peer) }
-                )
             }
         }
         item { Spacer(Modifier.height(14.dp)) }

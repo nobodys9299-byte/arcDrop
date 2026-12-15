@@ -1,9 +1,138 @@
 'use strict';
 
 const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+const { pathToFileURL } = require('url');
 const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, nativeImage } = require('electron');
 const QRCode = require('qrcode');
 const { ArcDropEngine } = require('./lan-engine');
+
+const IMG_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic']);
+const VID_EXTS = new Set(['.mp4', '.mkv', '.mov', '.avi', '.webm', '.3gp', '.m4v']);
+const thumbMissCache = new Map();
+let activePdfJobs = 0;
+const pdfWaitQueue = [];
+
+function runPdfJob(fn) {
+  return new Promise((resolve) => {
+    const start = () => {
+      activePdfJobs += 1;
+      Promise.resolve().then(fn).then(resolve, () => resolve('')).finally(() => {
+        activePdfJobs -= 1;
+        const next = pdfWaitQueue.shift();
+        if (next) next();
+      });
+    };
+    if (activePdfJobs < 2) start();
+    else pdfWaitQueue.push(start);
+  });
+}
+
+function renderPdfThumbWin(srcPath, dstPath) {
+  if (process.platform !== 'win32') return Promise.resolve('');
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName System.Runtime.WindowsRuntime',
+    '$null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]',
+    '$null = [Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime]',
+    '$null = [Windows.Data.Pdf.PdfPageRenderOptions,Windows.Data.Pdf,ContentType=WindowsRuntime]',
+    '$null = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]',
+    "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]",
+    "$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]",
+    'function AwaitOp($op, $t) { $m = $asTaskGeneric.MakeGenericMethod($t); $task = $m.Invoke($null, @($op)); $task.Wait(); $task.Result }',
+    'function AwaitAct($act) { $task = $asTaskAction.Invoke($null, @($act)); $task.Wait() }',
+    '$sf = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:ARCDROP_SRC)) ([Windows.Storage.StorageFile])',
+    '$doc = AwaitOp ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])',
+    '$page = $doc.GetPage(0)',
+    '$opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions',
+    '$opts.DestinationWidth = 180',
+    '$ms = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream',
+    'AwaitAct ($page.RenderToStreamAsync($ms, $opts))',
+    '$page.Dispose()',
+    '$stream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($ms.GetInputStreamAt(0))',
+    '$fs = [System.IO.File]::Create($env:ARCDROP_DST)',
+    '$stream.CopyTo($fs)',
+    '$fs.Dispose()',
+    'exit 0'
+  ].join('; ');
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      {
+        env: { ...process.env, ARCDROP_SRC: srcPath, ARCDROP_DST: dstPath },
+        timeout: 12000,
+        windowsHide: true
+      },
+      () => {
+        try {
+          if (fs.existsSync(dstPath) && fs.statSync(dstPath).size > 0) {
+            resolve(pathToFileURL(dstPath).href);
+            return;
+          }
+        } catch { /* ignore */ }
+        resolve('');
+      }
+    );
+  });
+}
+
+async function resolveLocalThumbUrl(filePath) {
+  if (!filePath || typeof filePath !== 'string') return '';
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile()) return '';
+  } catch {
+    return '';
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  const isImg = IMG_EXTS.has(ext);
+  const isVid = VID_EXTS.has(ext);
+  const isPdf = ext === '.pdf';
+  if (!isImg && !isVid && !isPdf) return '';
+
+  const thumbDir = path.join(app.getPath('userData'), 'thumbs');
+  fs.mkdirSync(thumbDir, { recursive: true });
+  const key = crypto.createHash('sha1').update(`${filePath}|${stat.mtimeMs}|${stat.size}`).digest('hex');
+  const cacheExt = isPdf ? '.png' : '.jpg';
+  const cachePath = path.join(thumbDir, `${key}${cacheExt}`);
+  if (fs.existsSync(cachePath)) {
+    try {
+      if (fs.statSync(cachePath).size > 0) return pathToFileURL(cachePath).href;
+    } catch { /* ignore */ }
+  }
+  if (thumbMissCache.has(key) && Date.now() - thumbMissCache.get(key) < 60_000) {
+    return '';
+  }
+
+  // PDF: render page 0 natively via Windows WinRT PdfDocument
+  if (isPdf) {
+    const url = await runPdfJob(() => renderPdfThumbWin(filePath, cachePath));
+    if (url) return url;
+  }
+
+  // Images & Videos (plus PDF fallback on macOS / Shell handler): Electron nativeImage.createThumbnailFromPath
+  try {
+    if (typeof nativeImage.createThumbnailFromPath === 'function') {
+      const thumb = await nativeImage.createThumbnailFromPath(filePath, { width: 180, height: 180 });
+      if (thumb && !thumb.isEmpty()) {
+        fs.writeFileSync(cachePath, isPdf ? thumb.toPNG() : thumb.toJPEG(80));
+        return pathToFileURL(cachePath).href;
+      }
+    }
+  } catch { /* fallback below */ }
+
+  // Direct file:// fallback for standard images
+  if (isImg) {
+    return pathToFileURL(filePath).href;
+  }
+
+  thumbMissCache.set(key, Date.now());
+  return '';
+}
 
 let mainWindow = null;
 let tray = null;
@@ -208,6 +337,9 @@ function registerIpc() {
   });
   ipcMain.handle('arcdrop:open-file', (_e, filePath) => {
     return shell.openPath(filePath);
+  });
+  ipcMain.handle('arcdrop:get-thumb', async (_e, filePath) => {
+    return resolveLocalThumbUrl(filePath);
   });
   ipcMain.handle('arcdrop:open-url', (_e, url) => {
     if (/^https?:\/\//i.test(String(url || ''))) {
