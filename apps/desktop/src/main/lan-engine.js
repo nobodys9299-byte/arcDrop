@@ -62,6 +62,7 @@ class ArcDropEngine extends EventEmitter {
     this.transferSeq = 0;
     this.transferSeqMap = new Map();
     this.cancelledQueued = new Set();
+    this.cancelledQueuedUploads = new Set();
     this.outgoingQueue = [];
     this.queueRunning = false;
     this.activeControls = new Map(); // transferId -> { abort() }
@@ -100,6 +101,7 @@ class ArcDropEngine extends EventEmitter {
     const t = this.transfers.get(transferId);
     if (t && t.status === 'queued') {
       this.cancelledQueued.add(transferId);
+      if (transferId.startsWith('in-')) this.cancelledQueuedUploads.add(transferId);
       t.status = 'cancelled';
       t.error = 'Cancelled';
       t.retryAvailable = this.retryMeta.has(transferId);
@@ -688,6 +690,7 @@ class ArcDropEngine extends EventEmitter {
       this.sessions.set(sessionId, session);
 
       if (autoAccept) {
+        this._enqueueIncomingPreview(session);
         this.emit('incoming-accepted', session);
         this._emitState();
         return this._sendJson(res, 200, { status: 'accepted', sessionId, uploadToken });
@@ -721,6 +724,15 @@ class ArcDropEngine extends EventEmitter {
       const session = this.sessions.get(decodeURIComponent(completeMatch[1]));
       if (session) {
         session.status = 'completed';
+        const prefix = `in-${session.sessionId}-`;
+        const now = Date.now();
+        for (const [id, t] of this.transfers.entries()) {
+          if (id.startsWith(prefix) && t.status === 'queued') {
+            t.status = 'cancelled';
+            t.error = 'Skipped';
+            t.updatedAt = now;
+          }
+        }
         this.emit('toast', {
           kind: 'success',
           message: `Received ${session.receivedCount} file(s) from ${session.from.name}`
@@ -746,11 +758,14 @@ class ArcDropEngine extends EventEmitter {
         return this._sendJson(res, 413, { ok: false, error: 'File exceeds limit' });
       }
 
+      const transferId = `in-${sessionId}-${fileId}`;
+      if (this.cancelledQueuedUploads.delete(transferId)) {
+        return this._sendJson(res, 409, { ok: false, error: 'Cancelled by receiver' });
+      }
       fs.mkdirSync(this.state.downloadDir, { recursive: true });
       const { fullPath, savedName } = resolveUniquePath(this.state.downloadDir, rawName);
       const partPath = `${fullPath}.part`;
       const hash = crypto.createHash('sha256');
-      const transferId = `in-${sessionId}-${fileId}`;
       const startedAt = Date.now();
       let receivedBytes = 0;
       let lastProgressEmit = 0;
@@ -958,11 +973,38 @@ class ArcDropEngine extends EventEmitter {
     return this._sendJson(res, 404, { ok: false, error: 'Not found' });
   }
 
+  _enqueueIncomingPreview(session) {
+    const now = Date.now();
+    for (const f of (session.files || [])) {
+      const transferId = `in-${session.sessionId}-${f.id}`;
+      if (this.transfers.has(transferId)) continue;
+      this.transferSeqMap.set(transferId, ++this.transferSeq);
+      this.transfers.set(transferId, {
+        id: transferId,
+        direction: 'receive',
+        peerName: session.from.name,
+        peerType: session.from.type,
+        fileName: f.name,
+        totalBytes: f.size,
+        transferredBytes: 0,
+        speedBps: 0,
+        etaSeconds: 0,
+        progress: 0,
+        status: 'queued',
+        retryAvailable: false,
+        updatedAt: now
+      });
+    }
+  }
+
   respondToSession(sessionId, accept, trustSender = false) {
     const session = this.sessions.get(sessionId);
     if (!session || session.status !== 'pending') return false;
     session.status = accept ? 'accepted' : 'rejected';
     session.reason = accept ? undefined : 'Declined by receiver';
+    if (accept) {
+      this._enqueueIncomingPreview(session);
+    }
     if (accept && trustSender && session.from?.id) {
       this.state.trustedDevices[session.from.id] = {
         id: session.from.id,

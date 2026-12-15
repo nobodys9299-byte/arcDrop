@@ -168,11 +168,17 @@ test('FIFO send queue transfers strictly one file at a time and pre-queues extra
 
   let maxConcurrentActive = 0;
   let sawQueued = false;
+  let receiverSawQueued = false;
   sender.on('state', (snap) => {
     const active = snap.transfers.filter(t => t.status === 'active').length;
     const queued = snap.transfers.filter(t => t.status === 'queued').length;
     if (active > maxConcurrentActive) maxConcurrentActive = active;
     if (queued > 0) sawQueued = true;
+  });
+  receiver.on('state', (snap) => {
+    if (snap.transfers.filter(t => t.direction === 'receive' && t.status === 'queued').length >= 2) {
+      receiverSawQueued = true;
+    }
   });
 
   await sender.start();
@@ -188,6 +194,7 @@ test('FIFO send queue transfers strictly one file at a time and pre-queues extra
     assert.equal(r2.length, 1);
     assert.equal(maxConcurrentActive, 1);
     assert.equal(sawQueued, true);
+    assert.equal(receiverSawQueued, true);
     assert.equal(sender.state.history.filter(h => h.direction === 'send').length, 3);
     assert.ok(sender.state.history.every(h => typeof h.mime === 'string' && h.mime.length > 0));
   } finally {

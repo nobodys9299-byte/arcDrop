@@ -81,6 +81,11 @@ class ArcDropServer(
     private var serverSocket: ServerSocket? = null
     private val sessions = ConcurrentHashMap<String, IncomingSession>()
     private val activeUploads = ConcurrentHashMap<String, Pair<Socket, AtomicBoolean>>()
+    private val cancelledQueuedUploads = ConcurrentHashMap.newKeySet<String>()
+
+    fun cancelQueuedUpload(transferId: String) {
+        cancelledQueuedUploads.add(transferId)
+    }
 
     fun cancelUpload(transferId: String): Boolean {
         val entry = activeUploads[transferId] ?: return false
@@ -441,8 +446,12 @@ class ArcDropServer(
             return
         }
 
-        val dest = callbacks.openUploadDestination(rawName, mime)
         val transferId = "in-$sessionId-$fileId"
+        if (cancelledQueuedUploads.remove(transferId)) {
+            sendJson(output, 409, mapOf("ok" to false, "error" to "Cancelled by receiver"))
+            return
+        }
+        val dest = callbacks.openUploadDestination(rawName, mime)
         val cancelFlag = AtomicBoolean(false)
         activeUploads[transferId] = socket to cancelFlag
         val startedAt = System.nanoTime()

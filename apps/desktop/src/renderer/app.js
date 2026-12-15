@@ -463,9 +463,10 @@ function render(snapshot) {
       activeIncomingId = req.sessionId;
       $('incomingFrom').textContent = `${req.from.name} (${req.from.type}) wants to send ${req.files.length} file(s) • ${formatBytes(req.totalBytes)}`;
       $('incomingFiles').innerHTML = req.files.map((f) => `
-        <div class="incoming-file-row">
-          <span>${escapeHtml(f.name)}</span>
-          <span style="color:var(--text-muted)">${formatBytes(f.size)}</span>
+        <div class="incoming-file-row" style="align-items:center;gap:10px">
+          ${fileThumbHtml(f.name, f.mime || '')}
+          <span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600">${escapeHtml(f.name)}</span>
+          <span style="color:var(--text-muted);flex-shrink:0">${formatBytes(f.size)}</span>
         </div>
       `).join('');
       $('incomingTrust').checked = true;

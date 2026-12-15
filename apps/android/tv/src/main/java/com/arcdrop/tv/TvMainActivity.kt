@@ -25,9 +25,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -59,8 +61,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import com.arcdrop.core.data.ArcDropController
+import com.arcdrop.core.data.ArcDropRuntime
 import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.DeviceType
@@ -78,13 +83,12 @@ class TvMainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        controller = ArcDropController(
+        controller = ArcDropRuntime.get(
             context = this,
             deviceType = DeviceType.TV,
             platformName = "android-tv",
             defaultName = if (!Build.MODEL.isNullOrBlank()) "${Build.MODEL} TV" else "Living Room TV"
         )
-        controller.start()
 
         setContent {
             val st by controller.state.collectAsState()
@@ -96,7 +100,7 @@ class TvMainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        controller.stop()
+        // ArcDropRuntime keeps the server and active transfers alive in background
     }
 }
 
@@ -352,24 +356,95 @@ private fun ArcDropTvApp(controller: ArcDropController) {
     }
 
     state.pendingRequest?.let { req ->
-        AlertDialog(
+        Dialog(
             onDismissRequest = { controller.respondToPending(false, false) },
-            containerColor = ArcColors.SurfaceElevated,
-            title = { Text("Incoming Files from ${req.fromName}", color = ArcColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("${req.files.size} file(s) • ${NetUtils.formatBytes(req.totalBytes)}", color = ArcColors.TextMuted, fontSize = 16.sp) },
-            dismissButton = {
-                Button(
-                    onClick = { controller.respondToPending(false, false) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Surface, contentColor = ArcColors.TextPrimary)
-                ) { Text("Decline", fontSize = 16.sp) }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { controller.respondToPending(true, true) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
-                ) { Text("Accept", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth(0.56f)
+                    .widthIn(max = 620.dp)
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(ArcColors.SurfaceElevated)
+                    .border(2.dp, ArcColors.Cyan.copy(alpha = 0.55f), RoundedCornerShape(26.dp))
+                    .padding(26.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ArcColors.Cyan.copy(alpha = 0.18f))
+                            .border(1.5.dp, ArcColors.Cyan.copy(alpha = 0.45f), RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(ArcIcons.Download, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("Incoming Files", color = ArcColors.TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                        Text(
+                            "${req.fromName} • ${req.files.size} ${if (req.files.size == 1) "file" else "files"} • ${NetUtils.formatBytes(req.totalBytes)}",
+                            color = ArcColors.Cyan,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(req.files, key = { it.id }) { f ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ArcColors.Surface)
+                                .border(1.dp, ArcColors.Border, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            FileThumbnail(fileName = f.name, mime = f.mime, size = 42.dp)
+                            Text(
+                                f.name,
+                                color = ArcColors.TextPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(NetUtils.formatBytes(f.size), color = ArcColors.TextMuted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.End)
+                ) {
+                    Button(
+                        onClick = { controller.respondToPending(false, false) },
+                        colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Surface, contentColor = ArcColors.Danger)
+                    ) { Text("Decline", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                    Button(
+                        onClick = { controller.respondToPending(true, true) },
+                        colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
+                    ) {
+                        Text(
+                            if (req.files.size > 1) "Accept (${req.files.size})" else "Accept",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
             }
-        )
+        }
     }
 }
 

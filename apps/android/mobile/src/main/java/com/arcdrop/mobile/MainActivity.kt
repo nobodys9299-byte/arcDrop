@@ -25,11 +25,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -78,6 +80,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.arcdrop.core.data.ArcDropController
+import com.arcdrop.core.data.ArcDropRuntime
 import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.DeviceType
@@ -101,13 +104,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        controller = ArcDropController(
+        controller = ArcDropRuntime.get(
             context = this,
             deviceType = DeviceType.MOBILE,
             platformName = "android",
             defaultName = Build.MODEL ?: "Android Phone"
         )
-        controller.start()
         handleIncomingIntent(intent)
 
         setContent {
@@ -130,7 +132,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        controller.stop()
+        // ArcDropRuntime keeps the server and active transfers alive in background
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -232,6 +234,17 @@ private fun ArcDropMobileApp(
                 receiveFiles = emptyList()
                 receiveError = err.message ?: "Could not load TV files"
             }
+        }
+    }
+
+    val context = LocalContext.current
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
         }
     }
 
@@ -383,43 +396,165 @@ private fun ArcDropMobileApp(
         )
     }
 
-    // Incoming file approval dialog
+    // Incoming file approval dialog — modern card layout with file badges & clear actions
     state.pendingRequest?.let { req ->
         var trust by remember(req.sessionId) { mutableStateOf(true) }
-        AlertDialog(
+        Dialog(
             onDismissRequest = { controller.respondToPending(false, false) },
-            containerColor = ArcColors.SurfaceElevated,
-            title = { Text("Incoming Files", color = ArcColors.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "${req.fromName} wants to send ${req.files.size} file(s) • ${NetUtils.formatBytes(req.totalBytes)}",
-                        color = ArcColors.TextMuted,
-                        fontSize = 13.sp
-                    )
-                    req.files.take(4).forEach { f ->
-                        Text("• ${f.name} (${NetUtils.formatBytes(f.size)})", color = ArcColors.TextPrimary, fontSize = 13.sp)
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { trust = !trust }) {
-                        Checkbox(checked = trust, onCheckedChange = { trust = it })
-                        Text("Remember this device", color = ArcColors.TextMuted, fontSize = 13.sp)
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { controller.respondToPending(false, false) }) {
-                    Text("Decline", color = ArcColors.TextMuted)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { controller.respondToPending(true, trust) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Cyan, contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg)
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .widthIn(max = 460.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(ArcColors.SurfaceElevated)
+                    .border(1.dp, ArcColors.Indigo.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // Header with icon + sender badge + summary
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Accept", fontWeight = FontWeight.Bold)
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(ArcColors.Cyan.copy(alpha = 0.25f), ArcColors.Indigo.copy(alpha = 0.28f))
+                                )
+                            )
+                            .border(1.dp, ArcColors.Cyan.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(ArcIcons.Download, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(22.dp))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("Incoming Files", color = ArcColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                req.fromName,
+                                color = ArcColors.Cyan,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(ArcColors.Indigo.copy(alpha = 0.2f))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    "${req.files.size} ${if (req.files.size == 1) "file" else "files"} • ${NetUtils.formatBytes(req.totalBytes)}",
+                                    color = ArcColors.TextPrimary,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Clean file card list
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(req.files, key = { it.id }) { f ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ArcColors.Surface)
+                                .border(1.dp, ArcColors.Border, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            FileThumbnail(
+                                fileName = f.name,
+                                mime = f.mime,
+                                size = 38.dp
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    f.name,
+                                    color = ArcColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    NetUtils.formatBytes(f.size),
+                                    color = ArcColors.TextMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Remember device toggle row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ArcColors.Surface)
+                        .border(1.dp, ArcColors.Border, RoundedCornerShape(12.dp))
+                        .clickable { trust = !trust }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(checked = trust, onCheckedChange = { trust = it })
+                    Column {
+                        Text("Remember this device", color = ArcColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Auto-accept future files from ${req.fromName}", color = ArcColors.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                // Clear dual action buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { controller.respondToPending(false, false) },
+                        modifier = Modifier.weight(0.9f).height(46.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Decline", color = ArcColors.Danger, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                    Button(
+                        onClick = { controller.respondToPending(true, trust) },
+                        modifier = Modifier.weight(1.3f).height(46.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ArcColors.Cyan,
+                            contentColor = if (ArcColors.IsLight) Color.White else ArcColors.Bg
+                        )
+                    ) {
+                        Text(
+                            if (req.files.size > 1) "Accept (${req.files.size})" else "Accept",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 14.sp
+                        )
+                    }
                 }
             }
-        )
+        }
     }
 
     // Receive from TV modal — enlarged full-width dialog with type filters & lazy real thumbnails
@@ -796,55 +931,10 @@ private fun SendTab(
             }
         }
 
-        // 2. Middle Section: NEARBY DEVICES
-        item {
-            Text(
-                "NEARBY DEVICES",
-                color = ArcColors.TextMuted,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-
-        if (state.peers.isEmpty()) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(ArcColors.Surface)
-                        .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
-                    Text("Searching local Wi-Fi…", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "Open ArcDrop on your TV or computer, or tap Scan QR above.",
-                        color = ArcColors.TextMuted,
-                        fontSize = 12.5.sp
-                    )
-                }
-            }
-        } else {
-            items(state.peers, key = { it.id }) { peer ->
-                PeerRowCard(
-                    peer = peer,
-                    stagedCount = stagedCount,
-                    onSend = { onSendToPeer(peer) },
-                    onText = { onTextToPeer(peer) },
-                    onReceive = { onReceiveFromPeer(peer) }
-                )
-            }
-        }
-
-        // 3. Bottom Section (BELOW Nearby Devices): TRANSFERS progress, queue, speed, View All, Cancel & Resend
+        // 2. Top-priority Section (ABOVE Nearby Devices): TRANSFERS progress, queue, speed, View All, Cancel & Resend
         if (state.transfers.isNotEmpty()) {
             item {
-                Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -914,6 +1004,51 @@ private fun SendTab(
                         )
                     }
                 }
+            }
+        }
+
+        // 3. Section: NEARBY DEVICES
+        item {
+            Text(
+                "NEARBY DEVICES",
+                color = ArcColors.TextMuted,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+
+        if (state.peers.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(ArcColors.Surface)
+                        .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
+                    Text("Searching local Wi-Fi…", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Open ArcDrop on your TV or computer, or tap Scan QR above.",
+                        color = ArcColors.TextMuted,
+                        fontSize = 12.5.sp
+                    )
+                }
+            }
+        } else {
+            items(state.peers, key = { it.id }) { peer ->
+                PeerRowCard(
+                    peer = peer,
+                    stagedCount = stagedCount,
+                    onSend = { onSendToPeer(peer) },
+                    onText = { onTextToPeer(peer) },
+                    onReceive = { onReceiveFromPeer(peer) }
+                )
             }
         }
         item { Spacer(Modifier.height(14.dp)) }
@@ -1078,7 +1213,7 @@ private fun PeerRowCard(
                 ) {
                     Text("Receive", color = ArcColors.Cyan, fontWeight = FontWeight.Bold, maxLines = 1, fontSize = 12.5.sp)
                 }
-            } else {
+            } else if (peer.type == DeviceType.DESKTOP) {
                 OutlinedButton(
                     onClick = onText,
                     modifier = Modifier.weight(0.9f).height(44.dp),

@@ -26,6 +26,7 @@ import com.arcdrop.core.net.ArcDropServer
 import com.arcdrop.core.net.LanDiscovery
 import com.arcdrop.core.net.NetUtils
 import com.arcdrop.core.net.OutgoingFile
+import com.arcdrop.core.service.ArcDropTransferService
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.CoroutineScope
@@ -294,13 +295,29 @@ class ArcDropController(
         }
 
         override fun onSessionCreated(session: IncomingSession, autoAccepted: Boolean) {
-            if (!autoAccepted) {
+            if (autoAccepted) {
+                enqueueIncomingPreview(session)
+            } else {
                 pendingQueue.add(session)
                 _state.update { it.copy(pendingRequest = pendingQueue.peek()) }
             }
         }
 
         override fun onSessionCompleted(session: IncomingSession) {
+            val prefix = "in-${session.sessionId}-"
+            val now = System.currentTimeMillis()
+            var changed = false
+            transfersMap.entries.forEach { (id, t) ->
+                if (id.startsWith(prefix) && t.status == "queued") {
+                    transfersMap[id] = t.copy(
+                        status = "cancelled",
+                        error = "Skipped",
+                        updatedAt = now
+                    )
+                    changed = true
+                }
+            }
+            if (changed) publishTransfers()
             toast("Received ${session.receivedCount} file(s) from ${session.fromName}")
         }
 
@@ -851,6 +868,9 @@ class ArcDropController(
         val prev = transfersMap[transferId]
         if (prev?.status == "queued") {
             cancelledQueuedIds.add(transferId)
+            if (transferId.startsWith("in-")) {
+                server.cancelQueuedUpload(transferId)
+            }
             transfersMap[transferId] = prev.copy(
                 status = "cancelled",
                 error = "Cancelled",
@@ -881,6 +901,9 @@ class ArcDropController(
         transfersMap.entries.forEach { (id, t) ->
             if (t.status == "queued") {
                 cancelledQueuedIds.add(id)
+                if (id.startsWith("in-")) {
+                    server.cancelQueuedUpload(id)
+                }
                 transfersMap[id] = t.copy(
                     status = "cancelled",
                     error = "Cancelled",
@@ -1081,9 +1104,36 @@ class ArcDropController(
         _state.update { it.copy(clipboard = emptyList()) }
     }
 
+    private fun enqueueIncomingPreview(session: IncomingSession) {
+        val now = System.currentTimeMillis()
+        for (f in session.files) {
+            val tid = "in-${session.sessionId}-${f.id}"
+            if (transfersMap.containsKey(tid)) continue
+            transferSeqMap[tid] = transferSeq.incrementAndGet()
+            transfersMap[tid] = TransferProgress(
+                id = tid,
+                direction = "receive",
+                peerName = session.fromName,
+                peerType = session.fromType,
+                fileName = f.name,
+                totalBytes = f.size,
+                transferredBytes = 0,
+                speedBps = 0,
+                progress = 0f,
+                status = "queued",
+                retryAvailable = false,
+                updatedAt = now
+            )
+        }
+        publishTransfers()
+    }
+
     fun respondToPending(accept: Boolean, trustSender: Boolean) {
         val current = pendingQueue.poll() ?: return
         server.respondToSession(current.sessionId, accept)
+        if (accept) {
+            enqueueIncomingPreview(current)
+        }
         if (accept && trustSender) {
             saveTrusted(
                 TrustedDevice(
@@ -1254,6 +1304,14 @@ class ArcDropController(
             }
         )
         _state.update { it.copy(transfers = list) }
+        val activeItems = list.filter { it.status == "active" }
+        val queuedCount = list.count { it.status == "queued" }
+        ArcDropTransferService.sync(
+            context = appContext,
+            active = activeItems.firstOrNull(),
+            queuedCount = queuedCount,
+            activeCount = activeItems.size
+        )
     }
 
     private fun toast(message: String, isError: Boolean = false) {
