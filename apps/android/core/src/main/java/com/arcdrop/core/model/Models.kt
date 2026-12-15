@@ -11,6 +11,17 @@ enum class DeviceType(val wire: String) {
     }
 }
 
+enum class AppThemeMode(val wire: String, val label: String) {
+    DARK("dark", "Dark"),
+    LIGHT("light", "Light"),
+    AMOLED("amoled", "AMOLED");
+
+    companion object {
+        fun fromWire(value: String?): AppThemeMode =
+            entries.firstOrNull { it.wire.equals(value, ignoreCase = true) } ?: DARK
+    }
+}
+
 data class DeviceInfo(
     val proto: String = "arcdrop/1",
     val id: String,
@@ -148,6 +159,7 @@ data class ArcDropState(
     val pairUri: String = "",
     val accepting: Boolean = true,
     val autoAccept: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
     val downloadDir: String = "",
     val serverReady: Boolean = false,
     val peers: List<PeerDevice> = emptyList(),

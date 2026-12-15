@@ -10,8 +10,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,59 +29,167 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.arcdrop.core.model.AppThemeMode
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 
-object ArcColors {
-    val Bg = Color(0xFF090B12)
-    val Surface = Color(0xFF111522)
-    val SurfaceElevated = Color(0xFF181E30)
-    val Border = Color(0xFF26304A)
-    val TextPrimary = Color(0xFFF5F7FF)
-    val TextMuted = Color(0xFF94A3B8)
-    val Cyan = Color(0xFF22D3EE)
-    val Indigo = Color(0xFF6366F1)
-    val Violet = Color(0xFF8B5CF6)
-    val Success = Color(0xFF10B981)
-    val Danger = Color(0xFFF43F5E)
-
-    val ArcGradient = Brush.linearGradient(
-        colors = listOf(Cyan, Indigo, Violet)
-    )
-}
-
-private val ArcColorScheme = darkColorScheme(
-    primary = ArcColors.Cyan,
-    onPrimary = ArcColors.Bg,
-    secondary = ArcColors.Indigo,
-    onSecondary = Color.White,
-    tertiary = ArcColors.Violet,
-    background = ArcColors.Bg,
-    onBackground = ArcColors.TextPrimary,
-    surface = ArcColors.Surface,
-    onSurface = ArcColors.TextPrimary,
-    surfaceVariant = ArcColors.SurfaceElevated,
-    onSurfaceVariant = ArcColors.TextMuted,
-    outline = ArcColors.Border,
-    error = ArcColors.Danger
+data class ArcPalette(
+    val bg: Color,
+    val bgTop: Color,
+    val bgBottom: Color,
+    val surface: Color,
+    val surfaceElevated: Color,
+    val border: Color,
+    val textPrimary: Color,
+    val textMuted: Color,
+    val cyan: Color,
+    val indigo: Color,
+    val violet: Color,
+    val success: Color,
+    val danger: Color,
+    val isLight: Boolean
 )
 
+private val DarkPalette = ArcPalette(
+    bg = Color(0xFF090B12),
+    bgTop = Color(0xFF0E1424),
+    bgBottom = Color(0xFF0B0A16),
+    surface = Color(0xFF111522),
+    surfaceElevated = Color(0xFF181E30),
+    border = Color(0xFF26304A),
+    textPrimary = Color(0xFFF5F7FF),
+    textMuted = Color(0xFF94A3B8),
+    cyan = Color(0xFF22D3EE),
+    indigo = Color(0xFF6366F1),
+    violet = Color(0xFF8B5CF6),
+    success = Color(0xFF10B981),
+    danger = Color(0xFFF43F5E),
+    isLight = false
+)
+
+private val LightPalette = ArcPalette(
+    bg = Color(0xFFF4F6FB),
+    bgTop = Color(0xFFE9F2FF),
+    bgBottom = Color(0xFFF3EEFF),
+    surface = Color(0xFFFFFFFF),
+    surfaceElevated = Color(0xFFF8FAFF),
+    border = Color(0xFFD5DDF0),
+    textPrimary = Color(0xFF0F172A),
+    textMuted = Color(0xFF475569),
+    cyan = Color(0xFF0284C7),
+    indigo = Color(0xFF4F46E5),
+    violet = Color(0xFF7C3AED),
+    success = Color(0xFF059669),
+    danger = Color(0xFFE11D48),
+    isLight = true
+)
+
+private val AmoledPalette = ArcPalette(
+    bg = Color(0xFF000000),
+    bgTop = Color(0xFF05070E),
+    bgBottom = Color(0xFF000000),
+    surface = Color(0xFF0A0D14),
+    surfaceElevated = Color(0xFF121722),
+    border = Color(0xFF222B3F),
+    textPrimary = Color(0xFFFFFFFF),
+    textMuted = Color(0xFF94A3B8),
+    cyan = Color(0xFF22D3EE),
+    indigo = Color(0xFF6366F1),
+    violet = Color(0xFFA78BFA),
+    success = Color(0xFF10B981),
+    danger = Color(0xFFF43F5E),
+    isLight = false
+)
+
+object ArcColors {
+    private var palette by mutableStateOf(DarkPalette)
+
+    val Bg: Color get() = palette.bg
+    val BgTop: Color get() = palette.bgTop
+    val BgBottom: Color get() = palette.bgBottom
+    val Surface: Color get() = palette.surface
+    val SurfaceElevated: Color get() = palette.surfaceElevated
+    val Border: Color get() = palette.border
+    val TextPrimary: Color get() = palette.textPrimary
+    val TextMuted: Color get() = palette.textMuted
+    val Cyan: Color get() = palette.cyan
+    val Indigo: Color get() = palette.indigo
+    val Violet: Color get() = palette.violet
+    val Success: Color get() = palette.success
+    val Danger: Color get() = palette.danger
+    val IsLight: Boolean get() = palette.isLight
+
+    val ArcGradient: Brush
+        get() = Brush.linearGradient(colors = listOf(Cyan, Indigo, Violet))
+
+    fun apply(mode: AppThemeMode) {
+        val next = when (mode) {
+            AppThemeMode.DARK -> DarkPalette
+            AppThemeMode.LIGHT -> LightPalette
+            AppThemeMode.AMOLED -> AmoledPalette
+        }
+        if (palette != next) {
+            palette = next
+        }
+    }
+}
+
 @Composable
-fun ArcDropTheme(content: @Composable () -> Unit) {
+fun ArcDropTheme(
+    mode: AppThemeMode = AppThemeMode.DARK,
+    content: @Composable () -> Unit
+) {
+    ArcColors.apply(mode)
+    val scheme = if (mode == AppThemeMode.LIGHT) {
+        lightColorScheme(
+            primary = ArcColors.Cyan,
+            onPrimary = Color.White,
+            secondary = ArcColors.Indigo,
+            onSecondary = Color.White,
+            tertiary = ArcColors.Violet,
+            background = ArcColors.Bg,
+            onBackground = ArcColors.TextPrimary,
+            surface = ArcColors.Surface,
+            onSurface = ArcColors.TextPrimary,
+            surfaceVariant = ArcColors.SurfaceElevated,
+            onSurfaceVariant = ArcColors.TextMuted,
+            outline = ArcColors.Border,
+            error = ArcColors.Danger
+        )
+    } else {
+        darkColorScheme(
+            primary = ArcColors.Cyan,
+            onPrimary = ArcColors.Bg,
+            secondary = ArcColors.Indigo,
+            onSecondary = Color.White,
+            tertiary = ArcColors.Violet,
+            background = ArcColors.Bg,
+            onBackground = ArcColors.TextPrimary,
+            surface = ArcColors.Surface,
+            onSurface = ArcColors.TextPrimary,
+            surfaceVariant = ArcColors.SurfaceElevated,
+            onSurfaceVariant = ArcColors.TextMuted,
+            outline = ArcColors.Border,
+            error = ArcColors.Danger
+        )
+    }
     MaterialTheme(
-        colorScheme = ArcColorScheme,
+        colorScheme = scheme,
         content = content
     )
 }
 
 @Composable
 fun ArcDropLogoMark(modifier: Modifier = Modifier, size: Dp = 44.dp) {
+    val c1 = ArcColors.Cyan
+    val c2 = ArcColors.Indigo
+    val c3 = ArcColors.Violet
     Canvas(modifier = modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
         val brush = Brush.linearGradient(
-            colors = listOf(ArcColors.Cyan, ArcColors.Indigo, ArcColors.Violet),
+            colors = listOf(c1, c2, c3),
             start = Offset(w * 0.12f, h * 0.5f),
             end = Offset(w * 0.88f, h * 0.5f)
         )
@@ -90,8 +202,8 @@ fun ArcDropLogoMark(modifier: Modifier = Modifier, size: Dp = 44.dp) {
             size = Size(w * 0.64f, h * 0.64f),
             style = Stroke(width = w * 0.095f, cap = StrokeCap.Round)
         )
-        drawCircle(color = ArcColors.Cyan, radius = w * 0.085f, center = Offset(w * 0.18f, h * 0.50f))
-        drawCircle(color = ArcColors.Violet, radius = w * 0.085f, center = Offset(w * 0.82f, h * 0.50f))
+        drawCircle(color = c1, radius = w * 0.085f, center = Offset(w * 0.18f, h * 0.50f))
+        drawCircle(color = c3, radius = w * 0.085f, center = Offset(w * 0.82f, h * 0.50f))
         val drop = Path().apply {
             moveTo(w * 0.50f, h * 0.49f)
             cubicTo(w * 0.62f, h * 0.49f, w * 0.68f, h * 0.58f, w * 0.68f, h * 0.67f)
@@ -132,7 +244,7 @@ fun QrCodeCard(content: String, size: Dp = 220.dp) {
             .size(size)
             .clip(RoundedCornerShape(22.dp))
             .background(Color.White)
-            .border(2.dp, ArcColors.Cyan.copy(alpha = 0.45f), RoundedCornerShape(22.dp)),
+            .border(2.dp, ArcColors.Cyan.copy(alpha = 0.55f), RoundedCornerShape(22.dp)),
         contentAlignment = Alignment.Center
     ) {
         if (bmp != null) {

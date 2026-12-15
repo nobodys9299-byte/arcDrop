@@ -154,6 +154,18 @@ object NetUtils {
         }
     }
 
+    fun formatSpeed(bytesPerSec: Long): String = "${formatBytes(bytesPerSec.coerceAtLeast(0L))}/s"
+
+    fun formatEta(remainingBytes: Long, bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L || remainingBytes <= 0L) return ""
+        val sec = (remainingBytes / bytesPerSec).coerceAtLeast(1L)
+        return when {
+            sec < 60L -> "${sec}s left"
+            sec < 3600L -> "${sec / 60L}m ${sec % 60L}s left"
+            else -> "${sec / 3600L}h ${(sec % 3600L) / 60L}m left"
+        }
+    }
+
     fun sha256Hex(digest: MessageDigest): String =
         digest.digest().joinToString("") { "%02x".format(it) }
 }

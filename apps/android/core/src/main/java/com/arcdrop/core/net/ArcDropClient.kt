@@ -12,16 +12,22 @@ import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 data class OutgoingFile(
     val id: String = UUID.randomUUID().toString(),
@@ -35,21 +41,58 @@ data class OutgoingFile(
 class ArcDropClient(private val context: Context) {
     private val gson = Gson()
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private val fastSocketFactory = object : SocketFactory() {
+        private val delegate = getDefault()
+        private fun tune(s: Socket): Socket = s.apply {
+            runCatching {
+                tcpNoDelay = true
+                sendBufferSize = 1024 * 1024
+                receiveBufferSize = 1024 * 1024
+            }
+        }
+        override fun createSocket(): Socket = tune(delegate.createSocket())
+        override fun createSocket(host: String?, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(host: String?, port: Int, localHost: java.net.InetAddress?, localPort: Int): Socket =
+            tune(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: java.net.InetAddress?, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(address: java.net.InetAddress?, port: Int, localAddress: java.net.InetAddress?, localPort: Int): Socket =
+            tune(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
     private val http = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
+        .socketFactory(fastSocketFactory)
+        .connectionPool(ConnectionPool(6, 30, TimeUnit.SECONDS))
+        .retryOnConnectionFailure(true)
+        .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .build()
 
     fun describeUri(uri: Uri): OutgoingFile {
-        var name = "file"
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
         var size = 0L
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (nIdx >= 0) name = c.getString(nIdx) ?: name
-                if (sIdx >= 0) size = c.getLong(sIdx).coerceAtLeast(0L)
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nIdx >= 0 && !c.isNull(nIdx)) name = c.getString(nIdx) ?: name
+                    if (sIdx >= 0 && !c.isNull(sIdx)) size = c.getLong(sIdx).coerceAtLeast(0L)
+                }
+            }
+        }
+        if (size <= 0L) {
+            runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) size = afd.length
+                }
             }
         }
         val safeName = NetUtils.sanitizeFilename(name)
@@ -87,10 +130,7 @@ class ArcDropClient(private val context: Context) {
         val payload = gson.toJson(mapOf("pin" to pin.trim(), "device" to self))
         val req = Request.Builder()
             .url("http://$host:$port/api/v1/pair")
-            .post(object : RequestBody() {
-                override fun contentType() = jsonMedia
-                override fun writeTo(sink: BufferedSink) { sink.writeUtf8(payload) }
-            })
+            .post(payload.toRequestBody(jsonMedia))
             .build()
         http.newCall(req).execute().use { res ->
             val obj = gson.fromJson(res.body?.string().orEmpty(), JsonObject::class.java)
@@ -103,19 +143,10 @@ class ArcDropClient(private val context: Context) {
     }
 
     suspend fun sendClipboard(peer: PeerDevice, self: DeviceInfo, text: String, token: String?) = withContext(Dispatchers.IO) {
-        val payload = gson.toJson(
-            mapOf(
-                "from" to self,
-                "text" to text,
-                "token" to token
-            )
-        )
+        val payload = gson.toJson(mapOf("from" to self, "text" to text, "token" to token))
         val req = Request.Builder()
             .url("http://${peer.host}:${peer.port}/api/v1/clipboard")
-            .post(object : RequestBody() {
-                override fun contentType() = jsonMedia
-                override fun writeTo(sink: BufferedSink) { sink.writeUtf8(payload) }
-            })
+            .post(payload.toRequestBody(jsonMedia))
             .build()
         http.newCall(req).execute().use { res ->
             if (!res.isSuccessful) throw IllegalStateException("Failed to send text (${res.code})")
@@ -144,10 +175,7 @@ class ArcDropClient(private val context: Context) {
         )
         val initReq = Request.Builder()
             .url("http://${peer.host}:${peer.port}/api/v1/send-request")
-            .post(object : RequestBody() {
-                override fun contentType() = jsonMedia
-                override fun writeTo(sink: BufferedSink) { sink.writeUtf8(reqPayload) }
-            })
+            .post(reqPayload.toRequestBody(jsonMedia))
             .build()
 
         var status: String
@@ -162,9 +190,9 @@ class ArcDropClient(private val context: Context) {
 
         val deadline = System.currentTimeMillis() + 65_000L
         while (status == "pending" && System.currentTimeMillis() < deadline) {
-            delay(500)
+            delay(400)
             val pollReq = Request.Builder()
-                .url("http://${peer.host}:${peer.port}/api/v1/session/${URLEncoder.encode(sessionId, "UTF-8")}")
+                .url("http://${peer.host}:${peer.port}/api/v1/session/${enc(sessionId)}")
                 .get()
                 .build()
             http.newCall(pollReq).execute().use { res ->
@@ -176,36 +204,56 @@ class ArcDropClient(private val context: Context) {
         }
 
         if (status != "accepted" || uploadToken.isNullOrEmpty()) {
-            throw IllegalStateException(reason?.takeIf { it.isNotBlank() } ?: if (status == "pending") "Request timed out" else "Transfer declined")
+            throw IllegalStateException(
+                reason?.takeIf { it.isNotBlank() }
+                    ?: if (status == "pending") "Request timed out" else "Transfer declined"
+            )
         }
 
         val shas = mutableListOf<String>()
         for (f in files) {
             val tid = "out-$sessionId-${f.id}"
-            val startAt = System.currentTimeMillis()
+            val startNano = System.nanoTime()
+            var totalSent = 0L
+            onProgress(
+                TransferProgress(
+                    id = tid,
+                    direction = "send",
+                    peerName = peer.name,
+                    peerType = peer.type,
+                    fileName = f.name,
+                    totalBytes = f.size,
+                    transferredBytes = 0,
+                    speedBps = 0,
+                    progress = 0f,
+                    status = "active"
+                )
+            )
+
             val qs = "sessionId=${enc(sessionId)}&fileId=${enc(f.id)}&name=${enc(f.name)}&size=${f.size}&mime=${enc(f.mime)}&token=${enc(uploadToken!!)}"
             val body = object : RequestBody() {
                 override fun contentType() = f.mime.toMediaType()
                 override fun contentLength() = if (f.size > 0L) f.size else -1L
                 override fun writeTo(sink: BufferedSink) {
-                    val stream = when {
+                    val rawStream = when {
                         f.file != null -> FileInputStream(f.file)
                         f.uri != null -> context.contentResolver.openInputStream(f.uri)
                         else -> null
                     } ?: throw IllegalStateException("Cannot open ${f.name}")
 
-                    stream.use { ins ->
-                        val buf = ByteArray(64 * 1024)
+                    BufferedInputStream(rawStream, 512 * 1024).use { ins ->
+                        val buf = ByteArray(256 * 1024)
                         var sent = 0L
-                        var lastEmit = 0L
+                        var lastEmitMs = 0L
                         while (true) {
                             val r = ins.read(buf)
                             if (r <= 0) break
                             sink.write(buf, 0, r)
                             sent += r
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmit >= 120L) {
-                                val elapsed = ((now - startAt).coerceAtLeast(50L)) / 1000.0
+                            totalSent = sent
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastEmitMs >= 100L) {
+                                val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.05)
                                 onProgress(
                                     TransferProgress(
                                         id = tid,
@@ -215,15 +263,16 @@ class ArcDropClient(private val context: Context) {
                                         fileName = f.name,
                                         totalBytes = f.size,
                                         transferredBytes = sent,
-                                        speedBps = (sent / elapsed).toLong(),
+                                        speedBps = (sent / elapsedSec).toLong(),
                                         progress = if (f.size > 0) (sent.toFloat() / f.size).coerceIn(0f, 0.99f) else 0.5f,
                                         status = "active",
-                                        updatedAt = now
+                                        updatedAt = nowMs
                                     )
                                 )
-                                lastEmit = now
+                                lastEmitMs = nowMs
                             }
                         }
+                        sink.flush()
                     }
                 }
             }
@@ -245,7 +294,7 @@ class ArcDropClient(private val context: Context) {
                             peerType = peer.type,
                             fileName = f.name,
                             totalBytes = f.size,
-                            transferredBytes = 0,
+                            transferredBytes = totalSent,
                             speedBps = 0,
                             progress = 0f,
                             status = "failed",
@@ -257,7 +306,8 @@ class ArcDropClient(private val context: Context) {
                 shas.add(obj.get("sha256")?.asString.orEmpty())
             }
 
-            val elapsed = ((System.currentTimeMillis() - startAt).coerceAtLeast(50L)) / 1000.0
+            val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.02)
+            val finalSize = if (f.size > 0L) f.size else totalSent
             onProgress(
                 TransferProgress(
                     id = tid,
@@ -265,23 +315,19 @@ class ArcDropClient(private val context: Context) {
                     peerName = peer.name,
                     peerType = peer.type,
                     fileName = f.name,
-                    totalBytes = f.size,
-                    transferredBytes = f.size,
-                    speedBps = (f.size / elapsed).toLong(),
+                    totalBytes = finalSize,
+                    transferredBytes = finalSize,
+                    speedBps = (finalSize / elapsedSec).toLong(),
                     progress = 1f,
                     status = "completed"
                 )
             )
         }
 
-        // Notify completion best-effort
         runCatching {
             val doneReq = Request.Builder()
                 .url("http://${peer.host}:${peer.port}/api/v1/session/${enc(sessionId)}/complete")
-                .post(object : RequestBody() {
-                    override fun contentType() = jsonMedia
-                    override fun writeTo(sink: BufferedSink) { sink.writeUtf8("{}") }
-                })
+                .post("{}".toRequestBody(jsonMedia))
                 .build()
             http.newCall(doneReq).execute().close()
         }

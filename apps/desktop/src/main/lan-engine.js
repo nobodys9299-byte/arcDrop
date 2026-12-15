@@ -51,6 +51,7 @@ class ArcDropEngine extends EventEmitter {
 
     this.httpPort = this.preferredPort;
     this.httpServer = null;
+    this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
     this.udpSocket = null;
     this.announceTimer = null;
     this.pruneTimer = null;
@@ -79,6 +80,7 @@ class ArcDropEngine extends EventEmitter {
       pin: loaded.pin || generatePin(),
       accepting: loaded.accepting !== undefined ? Boolean(loaded.accepting) : true,
       autoAccept: loaded.autoAccept !== undefined ? Boolean(loaded.autoAccept) : false,
+      theme: ['dark', 'light', 'amoled'].includes(loaded.theme) ? loaded.theme : 'dark',
       downloadDir: options.downloadDir || loaded.downloadDir || getDefaultDownloadDir(),
       trustedDevices: loaded.trustedDevices || {}, // id -> { id, name, type, token, fingerprint, pairedAt }
       history: Array.isArray(loaded.history) ? loaded.history.slice(0, 120) : [],
@@ -118,7 +120,8 @@ class ArcDropEngine extends EventEmitter {
       hosts: addrs.map(a => a.address),
       fingerprint: fp,
       accepting: this.state.accepting,
-      autoAccept: this.state.autoAccept
+      autoAccept: this.state.autoAccept,
+      theme: this.state.theme
     };
     if (includeSecret) {
       info.pin = this.state.pin;
@@ -170,6 +173,9 @@ class ArcDropEngine extends EventEmitter {
     }
     if (typeof patch.autoAccept === 'boolean') {
       this.state.autoAccept = patch.autoAccept;
+    }
+    if (['dark', 'light', 'amoled'].includes(patch.theme)) {
+      this.state.theme = patch.theme;
     }
     if (typeof patch.downloadDir === 'string' && patch.downloadDir.trim()) {
       const target = path.resolve(patch.downloadDir.trim());
@@ -252,6 +258,9 @@ class ArcDropEngine extends EventEmitter {
             res.destroy();
           }
         });
+      });
+      server.on('connection', (socket) => {
+        try { socket.setNoDelay(true); } catch { /* ignore */ }
       });
 
       const tryListen = (port) => {
@@ -626,7 +635,7 @@ class ArcDropEngine extends EventEmitter {
       this._emitState();
 
       await new Promise((resolve, reject) => {
-        const out = fs.createWriteStream(partPath);
+        const out = fs.createWriteStream(partPath, { highWaterMark: 1024 * 1024 });
         let failed = false;
 
         const fail = (err) => {
@@ -649,10 +658,12 @@ class ArcDropEngine extends EventEmitter {
           }
           hash.update(chunk);
           const now = Date.now();
-          if (now - lastProgressEmit >= 120) {
+          if (now - lastProgressEmit >= 100) {
             const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+            const speedBps = Math.round(receivedBytes / elapsed);
             transfer.transferredBytes = receivedBytes;
-            transfer.speedBps = Math.round(receivedBytes / elapsed);
+            transfer.speedBps = speedBps;
+            transfer.etaSeconds = declaredSize > receivedBytes && speedBps > 0 ? Math.max(1, Math.round((declaredSize - receivedBytes) / speedBps)) : 0;
             transfer.progress = declaredSize > 0 ? Math.min(0.99, receivedBytes / declaredSize) : 0.5;
             transfer.updatedAt = now;
             lastProgressEmit = now;
@@ -991,6 +1002,7 @@ class ArcDropEngine extends EventEmitter {
         port: peer.port,
         path: `/api/v1/upload?${qs.toString()}`,
         method: 'POST',
+        agent: this.httpAgent,
         headers: {
           'Content-Type': file.mime,
           'Content-Length': file.size,
@@ -1033,14 +1045,19 @@ class ArcDropEngine extends EventEmitter {
 
       let sent = 0;
       let lastEmit = 0;
-      const stream = fs.createReadStream(file.fullPath);
+      req.on('socket', (sock) => {
+        try { sock.setNoDelay(true); } catch { /* ignore */ }
+      });
+      const stream = fs.createReadStream(file.fullPath, { highWaterMark: 1024 * 1024 });
       stream.on('data', (chunk) => {
         sent += chunk.length;
         const now = Date.now();
-        if (now - lastEmit >= 120) {
+        if (now - lastEmit >= 100) {
           const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+          const speedBps = Math.round(sent / elapsed);
           transfer.transferredBytes = sent;
-          transfer.speedBps = Math.round(sent / elapsed);
+          transfer.speedBps = speedBps;
+          transfer.etaSeconds = file.size > sent && speedBps > 0 ? Math.max(1, Math.round((file.size - sent) / speedBps)) : 0;
           transfer.progress = file.size > 0 ? Math.min(0.99, sent / file.size) : 1;
           transfer.updatedAt = now;
           lastEmit = now;

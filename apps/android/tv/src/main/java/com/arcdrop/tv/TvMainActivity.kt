@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.arcdrop.core.data.ArcDropController
+import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.DeviceType
 import com.arcdrop.core.model.InboxItem
@@ -85,7 +86,8 @@ class TvMainActivity : ComponentActivity() {
         controller.start()
 
         setContent {
-            ArcDropTheme {
+            val st by controller.state.collectAsState()
+            ArcDropTheme(mode = st.themeMode) {
                 ArcDropTvApp(controller = controller)
             }
         }
@@ -115,7 +117,7 @@ private fun ArcDropTvApp(controller: ArcDropController) {
             .fillMaxSize()
             .background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0xFF141D35), ArcColors.Bg, Color(0xFF06070C)),
+                    colors = listOf(ArcColors.BgTop, ArcColors.Bg, ArcColors.BgBottom),
                     radius = 1400f
                 )
             )
@@ -191,42 +193,72 @@ private fun ArcDropTvApp(controller: ArcDropController) {
             }
         }
 
-        // Big-screen active transfer progress pill
-        state.transfers.firstOrNull { it.status == "active" }?.let { active ->
+        // Big-screen active (or recently completed) transfer progress card with live speed & ETA
+        val nowMs = System.currentTimeMillis()
+        val overlayTransfer = state.transfers.firstOrNull { it.status == "active" }
+            ?: state.transfers.firstOrNull { it.status == "completed" && (nowMs - it.updatedAt) < 8_000L }
+        overlayTransfer?.let { tx ->
+            val pct = (tx.progress * 100).toInt().coerceIn(0, 100)
+            val speedText = if (tx.speedBps > 0L) NetUtils.formatSpeed(tx.speedBps) else "Calculating…"
+            val rem = (tx.totalBytes - tx.transferredBytes).coerceAtLeast(0L)
+            val etaText = if (tx.status == "active") NetUtils.formatEta(rem, tx.speedBps) else ""
+            val accent = if (tx.status == "completed") ArcColors.Success else ArcColors.Cyan
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 26.dp)
-                    .width(560.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(Color(0xF012182B))
-                    .border(2.dp, ArcColors.Cyan, RoundedCornerShape(22.dp))
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .width(620.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(ArcColors.SurfaceElevated.copy(alpha = 0.96f))
+                    .border(2.5.dp, accent, RoundedCornerShape(24.dp))
+                    .padding(horizontal = 26.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        "Beaming ${active.fileName}",
+                        if (tx.status == "completed") "Received ${tx.fileName}" else "Receiving ${tx.fileName}",
                         color = ArcColors.TextPrimary,
-                        fontSize = 18.sp,
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    Text("${(active.progress * 100).toInt()}%", color = ArcColors.Cyan, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(accent.copy(alpha = 0.18f))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            if (tx.status == "completed") "Done • $speedText" else speedText,
+                            color = accent,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
                 }
                 LinearProgressIndicator(
-                    progress = { active.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(99.dp)),
-                    color = ArcColors.Cyan,
+                    progress = { tx.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(11.dp).clip(RoundedCornerShape(99.dp)),
+                    color = accent,
                     trackColor = ArcColors.Border
                 )
-                Text(
-                    "From ${active.peerName} • ${NetUtils.formatBytes(active.transferredBytes)} / ${NetUtils.formatBytes(active.totalBytes)}",
-                    color = ArcColors.TextMuted,
-                    fontSize = 14.sp
-                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    val bytesInfo = if (tx.totalBytes > 0L) {
+                        "${NetUtils.formatBytes(tx.transferredBytes)} / ${NetUtils.formatBytes(tx.totalBytes)}"
+                    } else {
+                        NetUtils.formatBytes(tx.transferredBytes)
+                    }
+                    Text("From ${tx.peerName} • $bytesInfo", color = ArcColors.TextMuted, fontSize = 14.sp)
+                    Text(
+                        if (etaText.isNotEmpty()) "$pct% • $etaText" else "$pct%",
+                        color = ArcColors.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }
@@ -279,7 +311,7 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
                 lineHeight = 46.sp
             )
             Text(
-                "Open ArcDrop on your phone or computer and scan the QR code to beam photos, videos, APKs, or links straight to this TV.",
+                "Open ArcDrop on your phone or computer and scan the QR code to send photos, videos, or APKs straight to this TV.",
                 color = ArcColors.TextMuted,
                 fontSize = 18.sp,
                 lineHeight = 26.sp
@@ -456,6 +488,17 @@ private fun TvInboxStage(state: ArcDropState, onOpen: (InboxItem) -> Unit) {
 private fun TvSettingsStage(state: ArcDropState, controller: ArcDropController) {
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("TV Settings", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Theme:", color = ArcColors.TextMuted, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            AppThemeMode.entries.forEach { mode ->
+                val active = state.themeMode == mode
+                TvActionButton(
+                    label = if (active) "${mode.label} (Active)" else mode.label,
+                    icon = if (active) ArcIcons.CheckCircle else ArcIcons.Settings,
+                    onClick = { controller.setThemeMode(mode) }
+                )
+            }
+        }
         TvToggleTile(
             title = "Accepting incoming files",
             subtitle = "Allow phones and computers to discover and beam to this TV.",

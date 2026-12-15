@@ -120,6 +120,14 @@ test('interactive approval flow accepts pending request and streams file', async
     const res = await sender.sendFiles(peer.id, [srcFile]);
     assert.equal(res[0].savedName, 'notes.txt');
     assert.equal(fs.readFileSync(path.join(dirB, 'dl', 'notes.txt'), 'utf8'), 'Hello ArcDrop from Mobile!');
+
+    // Verify theme persistence and transfer speed tracking
+    receiver.updateSettings({ theme: 'light' });
+    assert.equal(receiver.getSelfInfo(true).theme, 'light');
+    receiver.updateSettings({ theme: 'amoled' });
+    assert.equal(receiver.getSelfInfo(true).theme, 'amoled');
+    const transfers = sender.getSnapshot().transfers;
+    assert.ok(transfers.length >= 1 && transfers[0].speedBps > 0);
   } finally {
     await sender.stop();
     await receiver.stop();

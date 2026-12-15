@@ -72,6 +72,14 @@ function formatBytes(bytes) {
   return `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[i]}`;
 }
 
+function formatEta(remainingBytes, speedBps) {
+  if (!speedBps || speedBps <= 0 || !remainingBytes || remainingBytes <= 0) return '';
+  const sec = Math.max(1, Math.round(remainingBytes / speedBps));
+  if (sec < 60) return `${sec}s left`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s left`;
+  return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m left`;
+}
+
 function escapeHtml(str) {
   return String(str || '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -131,9 +139,25 @@ async function openPairModal() {
   }
 }
 
+function applyTheme(theme) {
+  const valid = ['dark', 'light', 'amoled'].includes(theme) ? theme : 'dark';
+  document.documentElement.setAttribute('data-theme', valid);
+  try { localStorage.setItem('arcdrop-theme', valid); } catch { /* ignore */ }
+  document.querySelectorAll('[data-theme-choice]').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-theme-choice') === valid);
+  });
+}
+
+try {
+  applyTheme(localStorage.getItem('arcdrop-theme') || 'dark');
+} catch {
+  applyTheme('dark');
+}
+
 function render(snapshot) {
   state = snapshot;
   const { self, peers, trustedDevices, pendingRequests, transfers, history, inbox, clipboard } = snapshot;
+  if (self.theme) applyTheme(self.theme);
 
   // Titlebar + sidebar self card
   $('statusText').textContent = self.accepting ? `${self.host}:${self.port}` : 'Receiving paused';
@@ -178,7 +202,7 @@ function render(snapshot) {
         </div>
         <div class="peer-meta" style="font-size:11.5px">${escapeHtml(p.host)}:${p.port} • ${escapeHtml(p.fingerprint || '')}</div>
         <div class="peer-actions">
-          <button class="btn-primary" data-send-peer="${escapeHtml(p.id)}">${stagedPaths.length ? `Beam ${stagedPaths.length}` : 'Send Files'}</button>
+          <button class="btn-primary" data-send-peer="${escapeHtml(p.id)}">${stagedPaths.length ? `Send ${stagedPaths.length} File${stagedPaths.length === 1 ? '' : 's'}` : 'Send Files'}</button>
         </div>
       </div>
     `).join('');
@@ -222,7 +246,7 @@ function render(snapshot) {
     });
   }
 
-  // Transfers
+  // Transfers with live speed pill, ETA & progress bar
   const panel = $('transfersPanel');
   if (transfers.length === 0) {
     panel.classList.add('hidden');
@@ -230,16 +254,24 @@ function render(snapshot) {
     panel.classList.remove('hidden');
     $('transfersList').innerHTML = transfers.slice(0, 6).map((t) => {
       const pct = Math.round((t.progress || 0) * 100);
-      const speed = t.status === 'active' && t.speedBps ? ` • ${formatBytes(t.speedBps)}/s` : '';
+      const speedText = t.speedBps ? `${formatBytes(t.speedBps)}/s` : 'Calculating…';
+      const remaining = Math.max(0, (t.totalBytes || 0) - (t.transferredBytes || 0));
+      const eta = t.status === 'active' ? formatEta(remaining, t.speedBps) : '';
       const cls = t.status === 'completed' ? 'done' : t.status === 'failed' ? 'failed' : '';
-      const label = t.direction === 'send' ? `Sending to ${t.peerName}` : `Receiving from ${t.peerName}`;
+      const label = t.direction === 'send' ? `To ${t.peerName}` : `From ${t.peerName}`;
+      const bytesText = t.totalBytes > 0 ? `${formatBytes(t.transferredBytes || 0)} / ${formatBytes(t.totalBytes)}` : formatBytes(t.transferredBytes || 0);
+      const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'failed' ? 'Failed' : speedText;
       return `
         <div class="transfer-row">
           <div class="transfer-head">
             <span class="transfer-name">${escapeHtml(t.fileName)}</span>
-            <span class="transfer-meta">${escapeHtml(label)} • ${pct}%${speed}</span>
+            <span class="speed-pill ${cls}">${escapeHtml(badgeText)}</span>
           </div>
           <div class="progress-track"><div class="progress-fill ${cls}" style="width:${pct}%"></div></div>
+          <div class="transfer-foot">
+            <span class="transfer-meta">${escapeHtml(label)} • ${bytesText}</span>
+            <span class="transfer-meta">${pct}%${eta ? ` • ${eta}` : ''}</span>
+          </div>
         </div>
       `;
     }).join('');
@@ -420,6 +452,23 @@ $('btnChangeFolder').addEventListener('click', async () => {
 $('btnRotatePin').addEventListener('click', async () => {
   await api.updateSettings({ rotatePin: true });
   showToast('Pairing PIN rotated', 'success');
+});
+
+// Theme selector & quick cycle
+document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const mode = btn.getAttribute('data-theme-choice');
+    applyTheme(mode);
+    await api.updateSettings({ theme: mode });
+  });
+});
+$('btnCycleTheme').addEventListener('click', async () => {
+  const order = ['dark', 'light', 'amoled'];
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  applyTheme(next);
+  await api.updateSettings({ theme: next });
+  showToast(`Theme: ${next.toUpperCase()}`, 'info');
 });
 
 // Manual pair form

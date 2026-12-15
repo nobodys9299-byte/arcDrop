@@ -23,6 +23,9 @@
         </span>
       </div>
       <div class="titlebar-actions">
+        <button class="icon-btn" id="btnCycleTheme" title="Switch Theme (Dark / Light / AMOLED)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
         <button class="icon-btn" id="btnShowQrTop" title="Show Pairing QR">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 14h3v3h-3zM20 14v3M14 20h7"/></svg>
         </button>
@@ -83,8 +86,8 @@
         <section class="view active" id="view-beam">
           <div class="view-header">
             <div>
-              <h1>Beam files anywhere</h1>
-              <p class="subtitle">Zero cloud. Instant peer-to-peer transfer across phone, TV, and computer.</p>
+              <h1>Send files fast</h1>
+              <p class="subtitle">Zero cloud. High-speed peer-to-peer transfer across phone, TV, and computer.</p>
             </div>
             <div class="header-actions">
               <button class="btn-ghost" id="btnManualPair">Pair by IP / PIN</button>
@@ -126,19 +129,19 @@
             <button class="btn-text" id="btnClearStaged">Clear</button>
           </div>
 
+          <div class="transfers-panel hidden" id="transfersPanel">
+            <div class="section-row">
+              <h3 class="section-title">Transfers &amp; Speed</h3>
+            </div>
+            <div class="transfers-list" id="transfersList"></div>
+          </div>
+
           <div class="section-row">
             <h3 class="section-title">Nearby Devices</h3>
             <span class="section-hint" id="radarHint">Listening on local Wi-Fi</span>
           </div>
 
           <div class="peers-grid" id="peersGrid"></div>
-
-          <div class="transfers-panel hidden" id="transfersPanel">
-            <div class="section-row">
-              <h3 class="section-title">Transfers</h3>
-            </div>
-            <div class="transfers-list" id="transfersList"></div>
-          </div>
         </section>
 
         <!-- CLIPBOARD VIEW -->
@@ -196,6 +199,20 @@
           </div>
 
           <div class="settings-grid">
+            <div class="card setting-card full-span">
+              <div class="toggle-row">
+                <div>
+                  <div class="setting-title">Appearance / Theme</div>
+                  <div class="setting-desc">Choose between Obsidian Dark, Clean Light, or pure AMOLED Midnight.</div>
+                </div>
+                <div class="theme-group" id="themeGroup">
+                  <button class="theme-btn active" data-theme-choice="dark">Dark</button>
+                  <button class="theme-btn" data-theme-choice="light">Light</button>
+                  <button class="theme-btn" data-theme-choice="amoled">AMOLED</button>
+                </div>
+              </div>
+            </div>
+
             <div class="card setting-card">
               <label class="field-label" for="setDeviceName">Device Name</label>
               <div class="inline-field">

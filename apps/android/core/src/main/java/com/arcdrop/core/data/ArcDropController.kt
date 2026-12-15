@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.ClipboardItem
 import com.arcdrop.core.model.DeviceInfo
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -72,6 +74,7 @@ class ArcDropController(
             fingerprint = fingerprint,
             accepting = prefs.getBoolean("accepting", true),
             autoAccept = prefs.getBoolean("auto_accept", deviceType == DeviceType.TV),
+            themeMode = AppThemeMode.fromWire(prefs.getString("theme_mode", "dark")),
             downloadDir = downloadFolder.absolutePath,
             inbox = loadList("inbox_json"),
             history = loadList("history_json"),
@@ -272,6 +275,11 @@ class ArcDropController(
         _state.update { it.copy(autoAccept = autoAccept) }
     }
 
+    fun setThemeMode(mode: AppThemeMode) {
+        prefs.edit().putString("theme_mode", mode.wire).apply()
+        _state.update { it.copy(themeMode = mode) }
+    }
+
     fun rotatePin() {
         val newPin = NetUtils.generatePin()
         prefs.edit().putString("pin", newPin).apply()
@@ -320,7 +328,12 @@ class ArcDropController(
         _state.update { it.copy(pendingRequest = pendingQueue.peek()) }
     }
 
-    fun pairByUriOrManual(host: String, port: Int, pin: String, onDone: (Result<PeerDevice>) -> Unit = {}) {
+    fun pairByUriOrManual(
+        host: String,
+        port: Int,
+        pin: String,
+        onDone: (Result<PeerDevice>) -> Unit = {}
+    ) {
         scope.launch {
             val result = runCatching {
                 val res = client.pairWithHost(host.trim(), port, pin.trim(), buildSelfInfo())
@@ -336,14 +349,19 @@ class ArcDropController(
                 )
                 peersMap[res.peer.id] = res.peer
                 publishPeers()
-                toast("Paired with ${res.peer.name}")
+                toast("Connected to ${res.peer.name}")
                 res.peer
             }
             if (result.isFailure) {
                 toast(result.exceptionOrNull()?.message ?: "Pairing failed", isError = true)
             }
-            onDone(result)
+            withContext(Dispatchers.Main) { onDone(result) }
         }
+    }
+
+    fun clearTransfers() {
+        transfersMap.entries.removeIf { it.value.status != "active" }
+        publishTransfers()
     }
 
     fun sendUris(peer: PeerDevice, uris: List<Uri>, onDone: (Result<Unit>) -> Unit = {}) {
@@ -353,7 +371,7 @@ class ArcDropController(
                 val outgoing = uris.map { client.describeUri(it) }
                 sendOutgoing(peer, outgoing)
             }
-            onDone(result)
+            withContext(Dispatchers.Main) { onDone(result) }
         }
     }
 
@@ -367,7 +385,7 @@ class ArcDropController(
                 }
                 sendOutgoing(peer, outgoing)
             }
-            onDone(result)
+            withContext(Dispatchers.Main) { onDone(result) }
         }
     }
 

@@ -10,6 +10,7 @@ import com.arcdrop.core.model.TransferProgress
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -27,7 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Pure-Kotlin HTTP/1.1 streaming server implementing the ArcDrop LAN Protocol v1.
- * Zero extra server dependencies, bounded memory streaming for multi-GB transfers.
+ * Supports both Content-Length and chunked transfer-encoding for JSON & binary streams,
+ * tuned with 512 KB buffered I/O and 1 MB TCP socket buffers for maximum LAN speed.
  */
 class ArcDropServer(
     private val callbacks: Callbacks
@@ -65,6 +67,7 @@ class ArcDropServer(
             try {
                 ss = ServerSocket().apply {
                     reuseAddress = true
+                    receiveBufferSize = 1024 * 1024
                     bind(InetSocketAddress("0.0.0.0", port))
                 }
                 boundPort = port
@@ -82,6 +85,11 @@ class ArcDropServer(
                 try {
                     val client = active.accept()
                     client.soTimeout = 120_000
+                    runCatching {
+                        client.tcpNoDelay = true
+                        client.receiveBufferSize = 1024 * 1024
+                        client.sendBufferSize = 1024 * 1024
+                    }
                     executor.execute { handleConnection(client) }
                 } catch (_: Exception) {
                     if (!running.get()) break
@@ -108,7 +116,7 @@ class ArcDropServer(
 
     private fun handleConnection(socket: Socket) {
         socket.use { s ->
-            val input = BufferedInputStream(s.getInputStream(), 32 * 1024)
+            val input = BufferedInputStream(s.getInputStream(), 512 * 1024)
             val output = s.getOutputStream()
             val requestLine = readAsciiLine(input) ?: return
             val parts = requestLine.split(" ")
@@ -329,7 +337,7 @@ class ArcDropServer(
                 append("Connection: close\r\n\r\n")
             }
             output.write(header.toByteArray(Charsets.US_ASCII))
-            FileInputStream(file).use { it.copyTo(output, 64 * 1024) }
+            BufferedInputStream(FileInputStream(file), 512 * 1024).use { it.copyTo(output, 512 * 1024) }
             output.flush()
             return
         }
@@ -359,12 +367,12 @@ class ArcDropServer(
         val target = NetUtils.resolveUniqueFile(callbacks.downloadDir(), rawName)
         val part = File(target.parentFile, "${target.name}.part")
         val transferId = "in-$sessionId-$fileId"
-        val startedAt = System.currentTimeMillis()
+        val startedAt = System.nanoTime()
         val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
         val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
         val digest = MessageDigest.getInstance("SHA-256")
         var received = 0L
-        var lastEmit = 0L
+        var lastEmitMs = 0L
 
         callbacks.onTransferProgress(
             TransferProgress(
@@ -382,7 +390,7 @@ class ArcDropServer(
         )
 
         try {
-            FileOutputStream(part).use { out ->
+            BufferedOutputStream(FileOutputStream(part), 512 * 1024).use { out ->
                 val onBytes: (ByteArray, Int) -> Unit = { buf, len ->
                     received += len
                     if (received > NetUtils.MAX_FILE_SIZE_BYTES) {
@@ -390,9 +398,9 @@ class ArcDropServer(
                     }
                     digest.update(buf, 0, len)
                     out.write(buf, 0, len)
-                    val now = System.currentTimeMillis()
-                    if (now - lastEmit >= 120L) {
-                        val elapsed = ((now - startedAt).coerceAtLeast(50L)) / 1000.0
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastEmitMs >= 100L) {
+                        val elapsedSec = ((System.nanoTime() - startedAt) / 1_000_000_000.0).coerceAtLeast(0.05)
                         callbacks.onTransferProgress(
                             TransferProgress(
                                 id = transferId,
@@ -402,20 +410,20 @@ class ArcDropServer(
                                 fileName = target.name,
                                 totalBytes = declaredSize,
                                 transferredBytes = received,
-                                speedBps = (received / elapsed).toLong(),
+                                speedBps = (received / elapsedSec).toLong(),
                                 progress = if (declaredSize > 0) (received.toFloat() / declaredSize).coerceIn(0f, 0.99f) else 0.5f,
                                 status = "active",
-                                updatedAt = now
+                                updatedAt = nowMs
                             )
                         )
-                        lastEmit = now
+                        lastEmitMs = nowMs
                     }
                 }
 
-                if (isChunked) {
-                    copyChunked(input, onBytes)
-                } else {
-                    copyFixed(input, contentLength, onBytes)
+                when {
+                    isChunked -> copyChunked(input, onBytes)
+                    contentLength >= 0L -> copyFixed(input, contentLength, onBytes)
+                    else -> copyUntilEof(input, onBytes)
                 }
             }
             if (!part.renameTo(target)) {
@@ -444,8 +452,8 @@ class ArcDropServer(
         }
 
         val sha = NetUtils.sha256Hex(digest)
-        val now = System.currentTimeMillis()
-        val elapsed = ((now - startedAt).coerceAtLeast(50L)) / 1000.0
+        val nowMs = System.currentTimeMillis()
+        val elapsedSec = ((System.nanoTime() - startedAt) / 1_000_000_000.0).coerceAtLeast(0.02)
         session.receivedCount++
 
         callbacks.onTransferProgress(
@@ -457,10 +465,10 @@ class ArcDropServer(
                 fileName = target.name,
                 totalBytes = if (declaredSize > 0) declaredSize else received,
                 transferredBytes = received,
-                speedBps = (received / elapsed).toLong(),
+                speedBps = (received / elapsedSec).toLong(),
                 progress = 1f,
                 status = "completed",
-                updatedAt = now
+                updatedAt = nowMs
             )
         )
 
@@ -473,7 +481,7 @@ class ArcDropServer(
             path = target.absolutePath,
             fromName = session.fromName,
             fromType = session.fromType.wire,
-            receivedAt = now
+            receivedAt = nowMs
         )
         callbacks.onFileReceived(item)
 
@@ -492,7 +500,7 @@ class ArcDropServer(
     }
 
     private fun copyFixed(input: InputStream, length: Long, onBytes: (ByteArray, Int) -> Unit) {
-        val buf = ByteArray(64 * 1024)
+        val buf = ByteArray(256 * 1024)
         var remaining = length
         while (remaining > 0L) {
             val toRead = minOf(buf.size.toLong(), remaining).toInt()
@@ -503,13 +511,21 @@ class ArcDropServer(
         }
     }
 
+    private fun copyUntilEof(input: InputStream, onBytes: (ByteArray, Int) -> Unit) {
+        val buf = ByteArray(256 * 1024)
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            onBytes(buf, read)
+        }
+    }
+
     private fun copyChunked(input: InputStream, onBytes: (ByteArray, Int) -> Unit) {
-        val buf = ByteArray(64 * 1024)
+        val buf = ByteArray(256 * 1024)
         while (true) {
             val sizeLine = readAsciiLine(input) ?: break
             val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
             if (chunkSize == 0) {
-                // consume trailing CRLF
                 readAsciiLine(input)
                 break
             }
@@ -525,19 +541,25 @@ class ArcDropServer(
     }
 
     private fun readJson(input: InputStream, headers: Map<String, String>): JsonObject {
-        val len = headers["content-length"]?.toIntOrNull() ?: 0
-        if (len <= 0) return JsonObject()
-        val capped = len.coerceAtMost(2 * 1024 * 1024)
-        val out = ByteArrayOutputStream(capped)
-        val buf = ByteArray(8192)
-        var remaining = capped
-        while (remaining > 0) {
-            val r = input.read(buf, 0, minOf(buf.size, remaining))
-            if (r <= 0) break
-            out.write(buf, 0, r)
-            remaining -= r
+        val maxJson = 4 * 1024 * 1024
+        val out = ByteArrayOutputStream()
+        val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+        val contentLength = headers["content-length"]?.toLongOrNull()
+
+        if (isChunked) {
+            copyChunked(input) { buf, len ->
+                if (out.size() + len <= maxJson) out.write(buf, 0, len)
+            }
+        } else if (contentLength != null && contentLength > 0L) {
+            copyFixed(input, contentLength.coerceAtMost(maxJson.toLong())) { buf, len ->
+                out.write(buf, 0, len)
+            }
+        } else {
+            return JsonObject()
         }
+
         val text = out.toString("UTF-8")
+        if (text.isBlank()) return JsonObject()
         return runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull() ?: JsonObject()
     }
 
