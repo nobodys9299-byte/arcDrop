@@ -1,9 +1,11 @@
 package com.arcdrop.core.data
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import com.arcdrop.core.model.AppThemeMode
 import com.arcdrop.core.model.ArcDropState
 import com.arcdrop.core.model.ClipboardItem
@@ -54,6 +56,8 @@ class ArcDropController(
     private val trustedMap = ConcurrentHashMap<String, TrustedDevice>()
     private val transfersMap = ConcurrentHashMap<String, TransferProgress>()
     private val sharedUrisById = ConcurrentHashMap<String, Uri>()
+    private val sendRetryMap = ConcurrentHashMap<String, Pair<PeerDevice, OutgoingFile>>()
+    private val pullRetryMap = ConcurrentHashMap<String, Pair<PeerDevice, RemoteFileItem>>()
     private val pendingQueue = java.util.concurrent.ConcurrentLinkedQueue<IncomingSession>()
 
     private val deviceId: String = prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
@@ -66,6 +70,8 @@ class ArcDropController(
     ).apply { mkdirs() }
     @Volatile
     private var downloadFolder: File = resolveInitialDownloadDir()
+    @Volatile
+    private var customTreeUri: Uri? = prefs.getString("download_tree_uri", null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
 
     private fun resolveInitialDownloadDir(): File {
         val saved = prefs.getString("download_dir", null)
@@ -74,6 +80,14 @@ class ArcDropController(
             if (runCatching { f.mkdirs(); f.exists() && f.canWrite() }.getOrDefault(false)) return f
         }
         return appDownloadFolder
+    }
+
+    private fun displayDownloadLocation(): String {
+        val tree = customTreeUri
+        if (tree != null) {
+            return prefs.getString("download_tree_label", null) ?: (tree.lastPathSegment ?: tree.toString())
+        }
+        return downloadFolder.absolutePath
     }
 
     private val _state = MutableStateFlow(
@@ -88,7 +102,7 @@ class ArcDropController(
             accepting = prefs.getBoolean("accepting", true),
             autoAccept = prefs.getBoolean("auto_accept", deviceType == DeviceType.TV),
             themeMode = AppThemeMode.fromWire(prefs.getString("theme_mode", "dark")),
-            downloadDir = downloadFolder.absolutePath,
+            downloadDir = displayDownloadLocation(),
             inbox = loadList("inbox_json"),
             history = loadList("history_json"),
             clipboard = loadList("clipboard_json")
@@ -126,6 +140,50 @@ class ArcDropController(
         }
 
         override fun downloadDir(): File = downloadFolder
+
+        override fun openUploadDestination(rawName: String, mime: String): ArcDropServer.UploadDestination {
+            val safe = NetUtils.sanitizeFilename(rawName)
+            val tree = customTreeUri
+            if (tree != null) {
+                val created = runCatching {
+                    val docId = DocumentsContract.getTreeDocumentId(tree)
+                    val parentDoc = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
+                    DocumentsContract.createDocument(appContext.contentResolver, parentDoc, mime, safe)
+                }.getOrNull()
+                if (created != null) {
+                    val os = appContext.contentResolver.openOutputStream(created)
+                    if (os != null) {
+                        return object : ArcDropServer.UploadDestination {
+                            override val savedName = safe
+                            override val savedPath = created.toString()
+                            override val outputStream = os
+                            override fun commit() {}
+                            override fun abort() {
+                                runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, created) }
+                            }
+                        }
+                    }
+                }
+            }
+            val target = NetUtils.resolveUniqueFile(downloadFolder, safe)
+            val part = File(target.parentFile, "${target.name}.part")
+            val os = java.io.FileOutputStream(part)
+            return object : ArcDropServer.UploadDestination {
+                override val savedName = target.name
+                override val savedPath = target.absolutePath
+                override val outputStream = os
+                override fun commit() {
+                    if (!part.renameTo(target)) {
+                        part.copyTo(target, overwrite = true)
+                        part.delete()
+                    }
+                }
+                override fun abort() {
+                    part.delete()
+                }
+            }
+        }
+
         override fun inboxItems(): List<InboxItem> = _state.value.inbox
 
         override fun openDownloadStream(id: String): Pair<InboxItem, java.io.InputStream>? {
@@ -133,6 +191,11 @@ class ArcDropController(
             val sharedUri = sharedUrisById[id]
             if (sharedUri != null) {
                 val stream = runCatching { appContext.contentResolver.openInputStream(sharedUri) }.getOrNull()
+                    ?: return null
+                return item to stream
+            }
+            if (item.path.startsWith("content://")) {
+                val stream = runCatching { appContext.contentResolver.openInputStream(Uri.parse(item.path)) }.getOrNull()
                     ?: return null
                 return item to stream
             }
@@ -168,6 +231,8 @@ class ArcDropController(
                         size = item.size,
                         peerName = item.fromName,
                         peerType = item.fromType,
+                        path = item.path,
+                        mime = item.mime,
                         sha256 = item.sha256,
                         status = "completed",
                         timestamp = item.receivedAt
@@ -312,11 +377,13 @@ class ArcDropController(
     }
 
     fun setDownloadDir(usePublicDownloads: Boolean) {
+        customTreeUri = null
+        prefs.edit().remove("download_tree_uri").remove("download_tree_label").apply()
         val target = if (usePublicDownloads) {
             val pub = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ArcDrop")
             val ok = runCatching { pub.mkdirs(); pub.exists() && pub.canWrite() }.getOrDefault(false)
             if (ok) pub else {
-                toast("Public Downloads not writable on this Android version — keeping App folder", isError = true)
+                toast("Public Downloads not writable — keeping App folder (use Choose Folder)", isError = true)
                 appDownloadFolder
             }
         } else {
@@ -326,6 +393,104 @@ class ArcDropController(
         prefs.edit().putString("download_dir", target.absolutePath).apply()
         _state.update { it.copy(downloadDir = target.absolutePath) }
         toast("Download folder: ${target.absolutePath}")
+    }
+
+    fun setCustomDownloadTree(treeUri: Uri) {
+        runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
+        }
+        customTreeUri = treeUri
+        val label = runCatching {
+            val id = DocumentsContract.getTreeDocumentId(treeUri)
+            id.replace(':', '/')
+        }.getOrDefault(treeUri.lastPathSegment ?: "Custom folder")
+        prefs.edit()
+            .putString("download_tree_uri", treeUri.toString())
+            .putString("download_tree_label", label)
+            .apply()
+        _state.update { it.copy(downloadDir = label) }
+        toast("Saving received files to: $label")
+    }
+
+    fun deleteHistoryEntry(id: String) {
+        _state.update { s ->
+            val updated = s.history.filterNot { it.id == id }
+            saveList("history_json", updated)
+            s.copy(history = updated)
+        }
+    }
+
+    fun cancelTransfer(transferId: String) {
+        if (!client.cancelTransfer(transferId)) {
+            server.cancelUpload(transferId)
+        }
+        transfersMap[transferId]?.let { prev ->
+            if (prev.status == "active") {
+                transfersMap[transferId] = prev.copy(
+                    status = "cancelled",
+                    error = "Cancelled",
+                    retryAvailable = sendRetryMap.containsKey(transferId) || pullRetryMap.containsKey(transferId),
+                    updatedAt = System.currentTimeMillis()
+                )
+                publishTransfers()
+            }
+        }
+    }
+
+    fun cancelAllTransfers() {
+        client.cancelAll()
+        server.cancelAllUploads()
+        val now = System.currentTimeMillis()
+        transfersMap.entries.forEach { (id, t) ->
+            if (t.status == "active") {
+                transfersMap[id] = t.copy(
+                    status = "cancelled",
+                    error = "Cancelled",
+                    retryAvailable = sendRetryMap.containsKey(id) || pullRetryMap.containsKey(id),
+                    updatedAt = now
+                )
+            }
+        }
+        publishTransfers()
+        toast("Cancelled active transfers")
+    }
+
+    fun retryTransfer(transferId: String) {
+        sendRetryMap[transferId]?.let { (peer, file) ->
+            transfersMap.remove(transferId)
+            publishTransfers()
+            scope.launch { runCatching { sendOutgoing(peer, listOf(file)) } }
+            return
+        }
+        pullRetryMap[transferId]?.let { (peer, item) ->
+            transfersMap.remove(transferId)
+            publishTransfers()
+            receiveFilesFromPeer(peer, listOf(item))
+            return
+        }
+        toast("Original file is no longer available to resend", isError = true)
+    }
+
+    fun retryAllFailed() {
+        val retryIds = transfersMap.values
+            .filter { (it.status == "failed" || it.status == "cancelled") && it.retryAvailable }
+            .map { it.id }
+        if (retryIds.isEmpty()) return
+        val sends = retryIds.mapNotNull { sendRetryMap[it] }
+        val pulls = retryIds.mapNotNull { pullRetryMap[it] }
+        retryIds.forEach { transfersMap.remove(it) }
+        publishTransfers()
+        sends.groupBy { it.first.id }.values.forEach { group ->
+            val peer = group.first().first
+            val files = group.map { it.second }
+            scope.launch { runCatching { sendOutgoing(peer, files) } }
+        }
+        pulls.groupBy { it.first.id }.values.forEach { group ->
+            val peer = group.first().first
+            val items = group.map { it.second }
+            receiveFilesFromPeer(peer, items)
+        }
     }
 
     fun addSharedFilesFromDevice(uris: List<Uri>) {
@@ -408,7 +573,14 @@ class ArcDropController(
                 toast("Receiving ${items.size} file(s) from ${peer.name}…")
                 var count = 0
                 for (rf in items) {
-                    val saved = client.downloadPeerFile(peer, rf, downloadFolder, token) { prog ->
+                    val saved = client.downloadPeerFile(
+                        peer = peer,
+                        item = rf,
+                        downloadDir = downloadFolder,
+                        customTreeUri = customTreeUri,
+                        token = token,
+                        onTransferRegistered = { tid -> pullRetryMap[tid] = peer to rf }
+                    ) { prog ->
                         transfersMap[prog.id] = prog
                         publishTransfers()
                     }
@@ -422,6 +594,8 @@ class ArcDropController(
                                 size = saved.size,
                                 peerName = peer.name,
                                 peerType = peer.type.wire,
+                                path = saved.path,
+                                mime = saved.mime,
                                 sha256 = saved.sha256,
                                 status = "completed",
                                 timestamp = saved.receivedAt
@@ -557,21 +731,29 @@ class ArcDropController(
         val token = trustedMap[peer.id]?.token
         toast("Sending ${outgoing.size} file(s) to ${peer.name}…")
         try {
-            val shas = client.sendFiles(peer, buildSelfInfo(), outgoing, token) { prog ->
+            val results = client.sendFiles(
+                peer = peer,
+                self = buildSelfInfo(),
+                files = outgoing,
+                token = token,
+                onTransferRegistered = { tid, f -> sendRetryMap[tid] = peer to f }
+            ) { prog ->
                 transfersMap[prog.id] = prog
                 publishTransfers()
             }
             val now = System.currentTimeMillis()
-            val added = outgoing.mapIndexed { idx, f ->
+            val added = results.map { r ->
                 HistoryEntry(
                     id = UUID.randomUUID().toString(),
                     direction = "send",
-                    fileName = f.name,
-                    size = f.size,
+                    fileName = r.file.name,
+                    size = r.file.size,
                     peerName = peer.name,
                     peerType = peer.type.wire,
-                    sha256 = shas.getOrNull(idx).orEmpty(),
-                    status = "completed",
+                    path = r.file.file?.absolutePath ?: (r.file.uri?.toString().orEmpty()),
+                    mime = r.file.mime,
+                    sha256 = r.sha256,
+                    status = if (r.ok) "completed" else if (r.cancelled) "cancelled" else "failed",
                     timestamp = now
                 )
             }
@@ -580,7 +762,13 @@ class ArcDropController(
                 saveList("history_json", newHistory)
                 s.copy(history = newHistory)
             }
-            toast("Sent ${outgoing.size} file(s) to ${peer.name}")
+            val okCount = results.count { it.ok }
+            val failCount = results.size - okCount
+            if (failCount == 0) {
+                toast("Sent $okCount file(s) to ${peer.name}")
+            } else {
+                toast("Sent $okCount / ${results.size} — tap Resend on stopped file(s)", isError = true)
+            }
         } catch (e: Exception) {
             toast(e.message ?: "Send failed", isError = true)
             throw e
@@ -619,7 +807,15 @@ class ArcDropController(
     }
 
     private fun publishTransfers() {
-        val list = transfersMap.values.sortedByDescending { it.updatedAt }.take(20)
+        val list = transfersMap.values.sortedWith(
+            compareBy<TransferProgress> {
+                when (it.status) {
+                    "active" -> 0
+                    "failed", "cancelled" -> 1
+                    else -> 2
+                }
+            }.thenByDescending { it.updatedAt }
+        )
         _state.update { it.copy(transfers = list) }
     }
 

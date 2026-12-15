@@ -31,10 +31,17 @@ function createBridge() {
       showToast('Use Electron desktop app (npm start) for native file picker.', 'info');
       return [];
     },
+    pickSendFolder: async () => [],
     pickFolder: async () => null,
     sendFiles: async () => {
       throw new Error('Launch with Electron (npm start) to send local files from disk.');
     },
+    cancelTransfer: (id) => post('cancel-transfer', { id }),
+    cancelAllTransfers: () => post('cancel-all'),
+    retryTransfer: (id) => post('retry-transfer', { id }),
+    retryAllFailed: () => post('retry-all'),
+    clearCompletedTransfers: () => post('clear-completed-transfers'),
+    deleteHistoryItem: (id) => post('delete-history-item', { id }),
     listPeerFiles: async (peerId) => (await post('list-peer-files', { peerId })).items || [],
     receivePeerFiles: (payload) => post('receive-peer-files', payload),
     sendClipboard: (payload) => post('send-clipboard', payload),
@@ -63,6 +70,13 @@ let stagedPaths = [];
 let activeIncomingId = null;
 let activeReceivePeerId = null;
 let activeReceiveItems = [];
+let activeTextPeerId = null;
+let showAllTransfers = false;
+let historyFilter = 'all';
+
+function cleanError(msg) {
+  return String(msg || 'Something went wrong').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -204,8 +218,9 @@ function render(snapshot) {
           </div>
         </div>
         <div class="peer-meta" style="font-size:11.5px">${escapeHtml(p.host)}:${p.port} • ${escapeHtml(p.fingerprint || '')}</div>
-        <div class="peer-actions">
-          <button class="btn-primary" data-send-peer="${escapeHtml(p.id)}">${stagedPaths.length ? `Send ${stagedPaths.length} File${stagedPaths.length === 1 ? '' : 's'}` : 'Send Files'}</button>
+        <div class="peer-actions" style="flex-wrap:wrap">
+          <button class="btn-primary" data-send-peer="${escapeHtml(p.id)}">${stagedPaths.length ? `Send ${stagedPaths.length} item${stagedPaths.length === 1 ? '' : 's'}` : 'Send Files'}</button>
+          <button class="btn-ghost" data-text-peer="${escapeHtml(p.id)}">Text</button>
           ${p.type === 'tv' ? `<button class="btn-secondary" data-receive-peer="${escapeHtml(p.id)}">Receive</button>` : ''}
         </div>
       </div>
@@ -223,8 +238,21 @@ function render(snapshot) {
           await api.sendFiles({ peerId, filePaths: files });
           setStaged([]);
         } catch (err) {
-          showToast(err.message, 'error');
+          showToast(cleanError(err.message), 'error');
         }
+      });
+    });
+
+    grid.querySelectorAll('[data-text-peer]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const peerId = btn.getAttribute('data-text-peer');
+        const peer = peers.find((p) => p.id === peerId);
+        if (!peer) return;
+        activeTextPeerId = peer.id;
+        $('textModalTitle').textContent = `Send Text to ${peer.name}`;
+        $('quickTextInput').value = '';
+        $('textModal').classList.remove('hidden');
+        $('quickTextInput').focus();
       });
     });
 
@@ -258,26 +286,48 @@ function render(snapshot) {
     });
   }
 
-  // Transfers with live speed pill, ETA & progress bar
+  // Transfers with live speed pill, ETA, ALL files view, Cancel & Resend
   const panel = $('transfersPanel');
   if (transfers.length === 0) {
     panel.classList.add('hidden');
   } else {
     panel.classList.remove('hidden');
-    $('transfersList').innerHTML = transfers.slice(0, 6).map((t) => {
+    const activeCount = transfers.filter((t) => t.status === 'active').length;
+    const failedCount = transfers.filter((t) => (t.status === 'failed' || t.status === 'cancelled') && t.retryAvailable).length;
+    const doneCount = transfers.filter((t) => t.status === 'completed').length;
+    $('transfersHeading').textContent = `Transfers & Speed (${transfers.length})`;
+    const headerBtns = [];
+    if (activeCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnCancelAllTx" style="color:var(--danger)">Cancel All</button>`);
+    if (failedCount > 0) headerBtns.push(`<button class="btn-secondary" id="btnRetryAllTx">Resend All (${failedCount})</button>`);
+    if (doneCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnClearDoneTx">Clear Done</button>`);
+    $('transfersHeaderActions').innerHTML = headerBtns.join('');
+    document.getElementById('btnCancelAllTx')?.addEventListener('click', () => api.cancelAllTransfers());
+    document.getElementById('btnRetryAllTx')?.addEventListener('click', () => api.retryAllFailed().catch((e) => showToast(cleanError(e.message), 'error')));
+    document.getElementById('btnClearDoneTx')?.addEventListener('click', () => api.clearCompletedTransfers());
+
+    const visible = showAllTransfers ? transfers : transfers.slice(0, 5);
+    const rowsHtml = visible.map((t) => {
       const pct = Math.round((t.progress || 0) * 100);
-      const speedText = t.speedBps ? `${formatBytes(t.speedBps)}/s` : 'Calculating…';
+      const speedText = t.speedBps ? `${formatBytes(t.speedBps)}/s` : 'Starting…';
       const remaining = Math.max(0, (t.totalBytes || 0) - (t.transferredBytes || 0));
       const eta = t.status === 'active' ? formatEta(remaining, t.speedBps) : '';
-      const cls = t.status === 'completed' ? 'done' : t.status === 'failed' ? 'failed' : '';
+      const cls = t.status === 'completed' ? 'done' : (t.status === 'failed' || t.status === 'cancelled') ? 'failed' : '';
       const label = t.direction === 'send' ? `To ${t.peerName}` : `From ${t.peerName}`;
       const bytesText = t.totalBytes > 0 ? `${formatBytes(t.transferredBytes || 0)} / ${formatBytes(t.totalBytes)}` : formatBytes(t.transferredBytes || 0);
-      const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'failed' ? 'Failed' : speedText;
+      const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'cancelled' ? 'Cancelled' : t.status === 'failed' ? 'Failed' : speedText;
+      const actionBtn = t.status === 'active'
+        ? `<button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;color:var(--danger)" data-cancel-tx="${escapeHtml(t.id)}">Cancel</button>`
+        : ((t.status === 'failed' || t.status === 'cancelled') && t.retryAvailable
+          ? `<button class="btn-secondary" style="padding:4px 10px;font-size:11.5px;color:var(--cyan)" data-retry-tx="${escapeHtml(t.id)}">${t.direction === 'send' ? 'Resend' : 'Retry'}</button>`
+          : '');
       return `
         <div class="transfer-row">
           <div class="transfer-head">
             <span class="transfer-name">${escapeHtml(t.fileName)}</span>
-            <span class="speed-pill ${cls}">${escapeHtml(badgeText)}</span>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="speed-pill ${cls}">${escapeHtml(badgeText)}</span>
+              ${actionBtn}
+            </div>
           </div>
           <div class="progress-track"><div class="progress-fill ${cls}" style="width:${pct}%"></div></div>
           <div class="transfer-foot">
@@ -287,6 +337,13 @@ function render(snapshot) {
         </div>
       `;
     }).join('');
+    const toggleBtn = transfers.length > 5
+      ? `<button class="btn-ghost full-width" id="btnToggleAllTx" style="margin-top:6px">${showAllTransfers ? 'Show fewer' : `Show all ${transfers.length} files`}</button>`
+      : '';
+    $('transfersList').innerHTML = rowsHtml + toggleBtn;
+    $('transfersList').querySelectorAll('[data-cancel-tx]').forEach((b) => b.addEventListener('click', () => api.cancelTransfer(b.getAttribute('data-cancel-tx'))));
+    $('transfersList').querySelectorAll('[data-retry-tx]').forEach((b) => b.addEventListener('click', () => api.retryTransfer(b.getAttribute('data-retry-tx')).catch((e) => showToast(cleanError(e.message), 'error'))));
+    document.getElementById('btnToggleAllTx')?.addEventListener('click', () => { showAllTransfers = !showAllTransfers; render(state); });
   }
 
   // Clipboard target dropdown + feed
@@ -321,26 +378,26 @@ function render(snapshot) {
     b.addEventListener('click', () => api.openUrl(b.getAttribute('data-open-url')));
   });
 
-  // History with Open & Folder buttons (replaces separate Inbox view)
-  $('historyList').innerHTML = history.length === 0
-    ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent and received files will appear here with quick Open and Folder buttons.</p></div>`
-    : history.map((h) => `
+  // History with filters, Open, Folder, and Delete buttons
+  const filteredHistory = history.filter((h) => historyFilter === 'all' ? true : h.direction === historyFilter);
+  $('historyList').innerHTML = filteredHistory.length === 0
+    ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent, received, and stopped files appear here with Open and Folder buttons.</p></div>`
+    : filteredHistory.map((h) => `
       <div class="list-row">
         <span class="dir-badge ${h.direction === 'send' ? 'out' : 'in'}">${h.direction === 'send' ? 'SENT' : 'RECV'}</span>
         <div class="list-main">
           <div class="list-title">${escapeHtml(h.fileName)}</div>
-          <div class="list-sub">${formatBytes(h.size)} • ${h.direction === 'send' ? 'To' : 'From'} ${escapeHtml(h.peerName)} • ${new Date(h.timestamp).toLocaleString()} ${h.sha256 ? `• SHA ${escapeHtml(h.sha256.slice(0, 8))}` : ''}</div>
+          <div class="list-sub">${formatBytes(h.size)} • ${h.direction === 'send' ? 'To' : 'From'} ${escapeHtml(h.peerName)} • ${escapeHtml((h.status || 'completed').toUpperCase())} • ${new Date(h.timestamp).toLocaleString()}</div>
         </div>
-        ${h.path ? `
-          <div class="list-actions">
-            <button class="btn-secondary" data-open-file="${escapeHtml(h.path)}">Open</button>
-            <button class="btn-ghost" data-reveal-file="${escapeHtml(h.path)}">Folder</button>
-          </div>
-        ` : ''}
+        <div class="list-actions">
+          ${h.path && h.status === 'completed' ? `<button class="btn-secondary" data-open-file="${escapeHtml(h.path)}">Open</button><button class="btn-ghost" data-reveal-file="${escapeHtml(h.path)}">Folder</button>` : ''}
+          <button class="btn-ghost" style="color:var(--danger)" data-del-hist="${escapeHtml(h.id)}">×</button>
+        </div>
       </div>
     `).join('');
   $('historyList').querySelectorAll('[data-open-file]').forEach((b) => b.addEventListener('click', () => api.openFile(b.getAttribute('data-open-file'))));
   $('historyList').querySelectorAll('[data-reveal-file]').forEach((b) => b.addEventListener('click', () => api.revealFile(b.getAttribute('data-reveal-file'))));
+  $('historyList').querySelectorAll('[data-del-hist]').forEach((b) => b.addEventListener('click', () => api.deleteHistoryItem(b.getAttribute('data-del-hist'))));
 
   // Trusted devices
   $('trustedList').innerHTML = trustedDevices.length === 0
@@ -405,7 +462,31 @@ $('btnManualPair').addEventListener('click', openPairModal);
 $('btnClosePairModal').addEventListener('click', () => $('pairModal').classList.add('hidden'));
 $('btnRefreshRadar').addEventListener('click', () => { api.discover(); showToast('Scanning local Wi-Fi…', 'info'); });
 $('btnPickFiles').addEventListener('click', async () => setStaged([...stagedPaths, ...(await api.pickFiles())]));
+$('btnPickFolderSend').addEventListener('click', async () => setStaged([...stagedPaths, ...(await api.pickSendFolder())]));
 $('btnClearStaged').addEventListener('click', () => setStaged([]));
+
+$('btnCloseTextModal').addEventListener('click', () => $('textModal').classList.add('hidden'));
+$('btnCancelTextModal').addEventListener('click', () => $('textModal').classList.add('hidden'));
+$('btnConfirmQuickText').addEventListener('click', async () => {
+  const text = $('quickTextInput').value.trim();
+  if (!text || !activeTextPeerId) return showToast('Enter text or link first', 'error');
+  try {
+    await api.sendClipboard({ peerId: activeTextPeerId, text });
+    $('textModal').classList.add('hidden');
+  } catch (err) {
+    showToast(cleanError(err.message), 'error');
+  }
+});
+
+document.querySelectorAll('[data-hfilter]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    historyFilter = btn.getAttribute('data-hfilter');
+    document.querySelectorAll('[data-hfilter]').forEach((b) => {
+      b.className = b === btn ? 'btn-secondary' : 'btn-ghost';
+    });
+    if (state) render(state);
+  });
+});
 async function openReceiveModal(peer) {
   activeReceivePeerId = peer.id;
   activeReceiveItems = [];

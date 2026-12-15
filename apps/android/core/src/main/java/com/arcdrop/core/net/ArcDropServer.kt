@@ -23,17 +23,25 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Pure-Kotlin HTTP/1.1 streaming server implementing the ArcDrop LAN Protocol v1.
- * Supports both Content-Length and chunked transfer-encoding for JSON & binary streams,
- * tuned with 512 KB buffered I/O and 1 MB TCP socket buffers for maximum LAN speed.
+ * Supports cancelable streaming, Content-Length & chunked bodies, and custom SAF destinations.
  */
 class ArcDropServer(
     private val callbacks: Callbacks
 ) {
+    interface UploadDestination {
+        val savedName: String
+        val savedPath: String
+        val outputStream: OutputStream
+        fun commit()
+        fun abort()
+    }
+
     interface Callbacks {
         fun selfInfo(): DeviceInfo
         fun currentPin(): String
@@ -43,6 +51,7 @@ class ArcDropServer(
         fun isTokenValid(token: String?): Boolean
         fun onPairedDevice(id: String, name: String, type: String, platform: String, fingerprint: String, token: String)
         fun downloadDir(): File
+        fun openUploadDestination(rawName: String, mime: String): UploadDestination
         fun inboxItems(): List<InboxItem>
         fun openDownloadStream(id: String): Pair<InboxItem, InputStream>?
         fun onSessionCreated(session: IncomingSession, autoAccepted: Boolean)
@@ -56,7 +65,22 @@ class ArcDropServer(
     private val running = AtomicBoolean(false)
     private val executor = Executors.newCachedThreadPool()
     private var serverSocket: ServerSocket? = null
-    private val sessions = java.util.concurrent.ConcurrentHashMap<String, IncomingSession>()
+    private val sessions = ConcurrentHashMap<String, IncomingSession>()
+    private val activeUploads = ConcurrentHashMap<String, Pair<Socket, AtomicBoolean>>()
+
+    fun cancelUpload(transferId: String): Boolean {
+        val entry = activeUploads[transferId] ?: return false
+        entry.second.set(true)
+        runCatching { entry.first.close() }
+        return true
+    }
+
+    fun cancelAllUploads() {
+        activeUploads.values.forEach { (sock, flag) ->
+            flag.set(true)
+            runCatching { sock.close() }
+        }
+    }
 
     @Volatile
     var boundPort: Int = NetUtils.DEFAULT_HTTP_PORT
@@ -148,9 +172,9 @@ class ArcDropServer(
             val query = parseQuery(if (qIdx >= 0) rawTarget.substring(qIdx + 1) else "")
 
             try {
-                route(method, path, query, headers, input, output)
+                route(method, path, query, headers, input, output, s)
             } catch (e: Exception) {
-                sendJson(output, 500, mapOf("ok" to false, "error" to (e.message ?: "Server error")))
+                runCatching { sendJson(output, 500, mapOf("ok" to false, "error" to (e.message ?: "Server error"))) }
             }
         }
     }
@@ -161,7 +185,8 @@ class ArcDropServer(
         query: Map<String, String>,
         headers: Map<String, String>,
         input: InputStream,
-        output: OutputStream
+        output: OutputStream,
+        socket: Socket
     ) {
         if (method == "GET" && path == "/api/v1/info") {
             sendJson(output, 200, callbacks.selfInfo())
@@ -281,7 +306,7 @@ class ArcDropServer(
         }
 
         if (method == "POST" && path == "/api/v1/upload") {
-            handleUpload(query, headers, input, output)
+            handleUpload(query, headers, input, output, socket)
             return
         }
 
@@ -361,7 +386,8 @@ class ArcDropServer(
         query: Map<String, String>,
         headers: Map<String, String>,
         input: InputStream,
-        output: OutputStream
+        output: OutputStream,
+        socket: Socket
     ) {
         val sessionId = query["sessionId"].orEmpty()
         val fileId = query["fileId"] ?: UUID.randomUUID().toString()
@@ -376,9 +402,10 @@ class ArcDropServer(
             return
         }
 
-        val target = NetUtils.resolveUniqueFile(callbacks.downloadDir(), rawName)
-        val part = File(target.parentFile, "${target.name}.part")
+        val dest = callbacks.openUploadDestination(rawName, mime)
         val transferId = "in-$sessionId-$fileId"
+        val cancelFlag = AtomicBoolean(false)
+        activeUploads[transferId] = socket to cancelFlag
         val startedAt = System.nanoTime()
         val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
         val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
@@ -392,7 +419,7 @@ class ArcDropServer(
                 direction = "receive",
                 peerName = session.fromName,
                 peerType = session.fromType,
-                fileName = target.name,
+                fileName = dest.savedName,
                 totalBytes = declaredSize,
                 transferredBytes = 0,
                 speedBps = 0,
@@ -402,8 +429,9 @@ class ArcDropServer(
         )
 
         try {
-            BufferedOutputStream(FileOutputStream(part), 512 * 1024).use { out ->
+            BufferedOutputStream(dest.outputStream, 512 * 1024).use { out ->
                 val onBytes: (ByteArray, Int) -> Unit = { buf, len ->
+                    if (cancelFlag.get()) throw IllegalStateException("Cancelled by user")
                     received += len
                     if (received > NetUtils.MAX_FILE_SIZE_BYTES) {
                         throw IllegalStateException("File exceeded 20 GB limit")
@@ -419,7 +447,7 @@ class ArcDropServer(
                                 direction = "receive",
                                 peerName = session.fromName,
                                 peerType = session.fromType,
-                                fileName = target.name,
+                                fileName = dest.savedName,
                                 totalBytes = declaredSize,
                                 transferredBytes = received,
                                 speedBps = (received / elapsedSec).toLong(),
@@ -438,29 +466,30 @@ class ArcDropServer(
                     else -> copyUntilEof(input, onBytes)
                 }
             }
-            if (!part.renameTo(target)) {
-                part.copyTo(target, overwrite = true)
-                part.delete()
-            }
+            if (cancelFlag.get()) throw IllegalStateException("Cancelled by user")
+            dest.commit()
         } catch (e: Exception) {
-            part.delete()
+            runCatching { dest.abort() }
+            val cancelled = cancelFlag.get()
             callbacks.onTransferProgress(
                 TransferProgress(
                     id = transferId,
                     direction = "receive",
                     peerName = session.fromName,
                     peerType = session.fromType,
-                    fileName = target.name,
+                    fileName = dest.savedName,
                     totalBytes = declaredSize,
                     transferredBytes = received,
                     speedBps = 0,
-                    progress = 0f,
-                    status = "failed",
-                    error = e.message
+                    progress = if (declaredSize > 0) (received.toFloat() / declaredSize).coerceIn(0f, 0.99f) else 0f,
+                    status = if (cancelled) "cancelled" else "failed",
+                    error = if (cancelled) "Cancelled" else e.message
                 )
             )
-            sendJson(output, 500, mapOf("ok" to false, "error" to (e.message ?: "Upload failed")))
+            runCatching { sendJson(output, 500, mapOf("ok" to false, "error" to (e.message ?: "Upload failed"))) }
             return
+        } finally {
+            activeUploads.remove(transferId)
         }
 
         val sha = NetUtils.sha256Hex(digest)
@@ -474,7 +503,7 @@ class ArcDropServer(
                 direction = "receive",
                 peerName = session.fromName,
                 peerType = session.fromType,
-                fileName = target.name,
+                fileName = dest.savedName,
                 totalBytes = if (declaredSize > 0) declaredSize else received,
                 transferredBytes = received,
                 speedBps = (received / elapsedSec).toLong(),
@@ -486,11 +515,11 @@ class ArcDropServer(
 
         val item = InboxItem(
             id = UUID.randomUUID().toString(),
-            name = target.name,
+            name = dest.savedName,
             size = received,
             mime = mime,
             sha256 = sha,
-            path = target.absolutePath,
+            path = dest.savedPath,
             fromName = session.fromName,
             fromType = session.fromType.wire,
             receivedAt = nowMs
@@ -503,10 +532,10 @@ class ArcDropServer(
             mapOf(
                 "ok" to true,
                 "fileId" to fileId,
-                "savedName" to target.name,
+                "savedName" to dest.savedName,
                 "size" to received,
                 "sha256" to sha,
-                "path" to target.absolutePath
+                "path" to dest.savedPath
             )
         )
     }

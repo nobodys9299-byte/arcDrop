@@ -221,4 +221,25 @@ object ArcIcons {
             }
         }
     }
+
+    val Close: ImageVector by lazy {
+        strokeIcon("Close") {
+            linePath(this) {
+                moveTo(6f, 6f); lineTo(18f, 18f)
+                moveTo(18f, 6f); lineTo(6f, 18f)
+            }
+        }
+    }
+
+    val Sun: ImageVector by lazy {
+        strokeIcon("Sun") {
+            linePath(this) {
+                moveTo(12f, 8f); arcToRelative(4f, 4f, 0f, true, false, 0f, 8f); arcToRelative(4f, 4f, 0f, true, false, 0f, -8f)
+                moveTo(12f, 2f); lineTo(12f, 4f)
+                moveTo(12f, 20f); lineTo(12f, 22f)
+                moveTo(2f, 12f); lineTo(4f, 12f)
+                moveTo(20f, 12f); lineTo(22f, 12f)
+            }
+        }
+    }
 }

@@ -110,10 +110,13 @@
               </svg>
             </div>
             <div class="drop-copy">
-              <h2>Drop files here to beam</h2>
-              <p>Or click to pick photos, videos, APKs, or documents. Drop directly onto a device card below for 1-step send.</p>
+              <h2>Drop files or folders here to send</h2>
+              <p>Or pick photos, videos, documents, or an entire folder. Drop directly onto a device card below for 1-step send.</p>
             </div>
-            <button class="btn-primary" id="btnPickFiles">Select Files</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn-primary" id="btnPickFiles">Select Files</button>
+              <button class="btn-secondary" id="btnPickFolderSend">Select Folder</button>
+            </div>
           </div>
 
           <div class="staged-strip hidden" id="stagedStrip">
@@ -126,7 +129,8 @@
 
           <div class="transfers-panel hidden" id="transfersPanel">
             <div class="section-row">
-              <h3 class="section-title">Transfers &amp; Speed</h3>
+              <h3 class="section-title" id="transfersHeading">Transfers &amp; Speed</h3>
+              <div class="header-actions" id="transfersHeaderActions"></div>
             </div>
             <div class="transfers-list" id="transfersList"></div>
           </div>
@@ -165,12 +169,17 @@
           <div class="view-header">
             <div>
               <h1>Transfer History</h1>
-              <p class="subtitle">Recent sent and received transfers — open files directly from here.</p>
+              <p class="subtitle">Recent sent, received, and stopped transfers — open files directly from here.</p>
             </div>
             <div class="header-actions">
               <button class="btn-ghost" id="btnOpenHistoryFolder">Open Folder</button>
               <button class="btn-ghost" id="btnClearHistory">Clear History</button>
             </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:14px" id="historyFilters">
+            <button class="btn-secondary active-pill" data-hfilter="all">All</button>
+            <button class="btn-ghost" data-hfilter="send">Sent</button>
+            <button class="btn-ghost" data-hfilter="receive">Received</button>
           </div>
           <div class="list-stack" id="historyList"></div>
         </section>
@@ -329,6 +338,21 @@
       <div class="modal-actions">
         <button class="btn-secondary" id="btnCancelReceive">Close</button>
         <button class="btn-primary hidden" id="btnReceiveAll">Receive All</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quick Send Text Modal (Desktop only) -->
+  <div class="modal-backdrop hidden" id="textModal">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <h2 id="textModalTitle">Send Text / Link</h2>
+        <button class="icon-btn" id="btnCloseTextModal">×</button>
+      </div>
+      <textarea id="quickTextInput" placeholder="Paste text or a https:// link…" style="margin-bottom:14px"></textarea>
+      <div class="modal-actions">
+        <button class="btn-secondary" id="btnCancelTextModal">Cancel</button>
+        <button class="btn-primary" id="btnConfirmQuickText">Send Text</button>
       </div>
     </div>
   </div>

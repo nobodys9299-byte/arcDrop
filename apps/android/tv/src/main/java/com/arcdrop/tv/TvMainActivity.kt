@@ -104,10 +104,13 @@ class TvMainActivity : ComponentActivity() {
 @Composable
 private fun ArcDropTvApp(controller: ArcDropController) {
     val state by controller.state.collectAsState()
-    var section by remember { mutableIntStateOf(0) } // 0 Receive (includes Nearby), 1 Inbox, 2 Settings
+    var section by remember { mutableIntStateOf(0) } // 0 Receive (+Nearby), 1 Inbox (Received/Sent), 2 History, 3 Settings
     val context = LocalContext.current
     val sharePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) controller.addSharedFilesFromDevice(uris)
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) controller.setCustomDownloadTree(treeUri)
     }
 
     LaunchedEffect(state.latestToast?.id) {
@@ -155,7 +158,8 @@ private fun ArcDropTvApp(controller: ArcDropController) {
 
                     TvNavButton("Receive", ArcIcons.QrCode, section == 0) { section = 0 }
                     TvNavButton("Inbox (${state.inbox.size})", ArcIcons.Folder, section == 1) { section = 1 }
-                    TvNavButton("Settings", ArcIcons.Settings, section == 2) { section = 2 }
+                    TvNavButton("History (${state.history.size})", ArcIcons.History, section == 2) { section = 2 }
+                    TvNavButton("Settings", ArcIcons.Settings, section == 3) { section = 3 }
                 }
 
                 // Live Wi-Fi pill
@@ -192,83 +196,117 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                     0 -> TvReceiveStage(state = state, controller = controller)
                     1 -> TvInboxStage(
                         state = state,
-                        onOpen = { openOnTv(context, it) },
+                        onOpen = { path, mime -> openPathOnTv(context, path, mime) },
                         onAddFiles = {
                             runCatching { sharePicker.launch(arrayOf("*/*")) }.onFailure {
                                 Toast.makeText(context, "No file picker found on this TV", Toast.LENGTH_SHORT).show()
                             }
                         }
                     )
-                    2 -> TvSettingsStage(state = state, controller = controller)
+                    2 -> TvHistoryStage(
+                        state = state,
+                        onOpen = { path, mime -> openPathOnTv(context, path, mime) },
+                        onClear = { controller.clearHistory() }
+                    )
+                    3 -> TvSettingsStage(
+                        state = state,
+                        controller = controller,
+                        onPickFolder = {
+                            runCatching { folderPicker.launch(null) }.onFailure {
+                                Toast.makeText(context, "No folder picker on this TV — use App Folder or Public Downloads", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
                 }
             }
         }
 
-        // Big-screen active (or recently completed) transfer progress card with live speed & ETA
+        // Big-screen multi-file transfer queue with live speed, Cancel & Resend
         val nowMs = System.currentTimeMillis()
-        val overlayTransfer = state.transfers.firstOrNull { it.status == "active" }
-            ?: state.transfers.firstOrNull { it.status == "completed" && (nowMs - it.updatedAt) < 8_000L }
-        overlayTransfer?.let { tx ->
-            val pct = (tx.progress * 100).toInt().coerceIn(0, 100)
-            val speedText = if (tx.speedBps > 0L) NetUtils.formatSpeed(tx.speedBps) else "Calculating…"
-            val rem = (tx.totalBytes - tx.transferredBytes).coerceAtLeast(0L)
-            val etaText = if (tx.status == "active") NetUtils.formatEta(rem, tx.speedBps) else ""
-            val accent = if (tx.status == "completed") ArcColors.Success else ArcColors.Cyan
+        val activeTransfers = state.transfers.filter { it.status == "active" }
+        val failedTransfers = state.transfers.filter { (it.status == "failed" || it.status == "cancelled") && it.retryAvailable }
+        val recentDone = if (activeTransfers.isEmpty() && failedTransfers.isEmpty()) {
+            state.transfers.filter { it.status == "completed" && (nowMs - it.updatedAt) < 8_000L }
+        } else emptyList()
+        val overlayItems = (activeTransfers + failedTransfers + recentDone)
+        if (overlayItems.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 26.dp)
-                    .width(620.dp)
+                    .padding(bottom = 22.dp)
+                    .width(720.dp)
                     .clip(RoundedCornerShape(24.dp))
-                    .background(ArcColors.SurfaceElevated.copy(alpha = 0.96f))
-                    .border(2.5.dp, accent, RoundedCornerShape(24.dp))
-                    .padding(horizontal = 26.dp, vertical = 18.dp),
+                    .background(ArcColors.SurfaceElevated.copy(alpha = 0.97f))
+                    .border(2.dp, if (failedTransfers.isNotEmpty() && activeTransfers.isEmpty()) ArcColors.Danger else ArcColors.Cyan, RoundedCornerShape(24.dp))
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        if (tx.status == "completed") "Received ${tx.fileName}" else "Receiving ${tx.fileName}",
+                        when {
+                            activeTransfers.isNotEmpty() -> "Transferring ${activeTransfers.size} file(s)"
+                            failedTransfers.isNotEmpty() -> "${failedTransfers.size} transfer(s) stopped"
+                            else -> "Transfer complete"
+                        },
                         color = ArcColors.TextPrimary,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(99.dp))
-                            .background(accent.copy(alpha = 0.18f))
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            if (tx.status == "completed") "Done • $speedText" else speedText,
-                            color = accent,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
-                LinearProgressIndicator(
-                    progress = { tx.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(11.dp).clip(RoundedCornerShape(99.dp)),
-                    color = accent,
-                    trackColor = ArcColors.Border
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    val bytesInfo = if (tx.totalBytes > 0L) {
-                        "${NetUtils.formatBytes(tx.transferredBytes)} / ${NetUtils.formatBytes(tx.totalBytes)}"
-                    } else {
-                        NetUtils.formatBytes(tx.transferredBytes)
-                    }
-                    Text("From ${tx.peerName} • $bytesInfo", color = ArcColors.TextMuted, fontSize = 14.sp)
-                    Text(
-                        if (etaText.isNotEmpty()) "$pct% • $etaText" else "$pct%",
-                        color = ArcColors.TextPrimary,
-                        fontSize = 15.sp,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Bold
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (activeTransfers.isNotEmpty()) {
+                            TvActionButton("Cancel All", ArcIcons.Close) { controller.cancelAllTransfers() }
+                        }
+                        if (failedTransfers.isNotEmpty()) {
+                            TvActionButton("Resend All", ArcIcons.Refresh) { controller.retryAllFailed() }
+                        }
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier.height(minOf(overlayItems.size * 76, 220).dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(overlayItems, key = { it.id }) { tx ->
+                        val pct = (tx.progress * 100).toInt().coerceIn(0, 100)
+                        val speedText = if (tx.speedBps > 0L) NetUtils.formatSpeed(tx.speedBps) else "Starting…"
+                        val accent = when (tx.status) {
+                            "completed" -> ArcColors.Success
+                            "failed", "cancelled" -> ArcColors.Danger
+                            else -> ArcColors.Cyan
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(tx.fileName, color = ArcColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    Text(
+                                        when (tx.status) {
+                                            "completed" -> "Done • $speedText"
+                                            "cancelled" -> "Cancelled"
+                                            "failed" -> "Failed"
+                                            else -> "$pct% • $speedText"
+                                        },
+                                        color = accent,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { tx.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
+                                    color = accent,
+                                    trackColor = ArcColors.Border
+                                )
+                            }
+                            if (tx.status == "active") {
+                                TvActionButton("Cancel", ArcIcons.Close) { controller.cancelTransfer(tx.id) }
+                            } else if ((tx.status == "failed" || tx.status == "cancelled") && tx.retryAvailable) {
+                                TvActionButton("Resend", ArcIcons.Refresh) { controller.retryTransfer(tx.id) }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -478,30 +516,24 @@ private fun TvNearbyStage(state: ArcDropState, controller: ArcDropController) {
 }
 
 @Composable
-private fun TvInboxStage(state: ArcDropState, onOpen: (InboxItem) -> Unit, onAddFiles: () -> Unit) {
+private fun TvInboxStage(state: ArcDropState, onOpen: (String, String) -> Unit, onAddFiles: () -> Unit) {
+    var mode by remember { mutableIntStateOf(0) } // 0 Received, 1 Sent / Shared
+    val receivedItems = state.inbox.filterNot { it.fromName.startsWith("Shared from ") }
+    val sentSharedItems = state.inbox.filter { it.fromName.startsWith("Shared from ") }
+
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("TV Inbox", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
             TvActionButton("Add Files to Share", ArcIcons.Upload) { onAddFiles() }
         }
 
-        if (state.clipboard.isNotEmpty()) {
-            val latest = state.clipboard.first()
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(ArcColors.Indigo.copy(alpha = 0.16f))
-                    .border(1.dp, ArcColors.Indigo.copy(alpha = 0.4f), RoundedCornerShape(20.dp))
-                    .padding(18.dp)
-            ) {
-                Text("LATEST LINK / TEXT FROM ${latest.fromName.uppercase()}", color = ArcColors.Cyan, fontSize = 11.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                Text(latest.text, color = ArcColors.TextPrimary, fontSize = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            TvActionButton("Received (${receivedItems.size})", if (mode == 0) ArcIcons.CheckCircle else ArcIcons.Download) { mode = 0 }
+            TvActionButton("Sent / Shared (${sentSharedItems.size})", if (mode == 1) ArcIcons.CheckCircle else ArcIcons.Upload) { mode = 1 }
         }
 
-        if (state.inbox.isEmpty()) {
+        val activeList = if (mode == 0) receivedItems else sentSharedItems
+        if (activeList.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -511,11 +543,16 @@ private fun TvInboxStage(state: ArcDropState, onOpen: (InboxItem) -> Unit, onAdd
                     .border(1.dp, ArcColors.Border, RoundedCornerShape(24.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Text("No files received yet. Beam something from your phone!", color = ArcColors.TextMuted, fontSize = 19.sp)
+                Text(
+                    if (mode == 0) "No received files yet. Send something from your phone or PC!"
+                    else "No shared/sent files yet. Select 'Add Files to Share' above.",
+                    color = ArcColors.TextMuted,
+                    fontSize = 19.sp
+                )
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(state.inbox, key = { it.id }) { item ->
+                items(activeList, key = { it.id }) { item ->
                     var focused by remember { mutableStateOf(false) }
                     val scale by animateFloatAsState(if (focused) 1.02f else 1f, label = "inboxScale")
                     Row(
@@ -527,13 +564,13 @@ private fun TvInboxStage(state: ArcDropState, onOpen: (InboxItem) -> Unit, onAdd
                             .border(if (focused) 2.5.dp else 1.dp, if (focused) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(20.dp))
                             .onFocusChanged { focused = it.isFocused }
                             .focusable()
-                            .clickable { onOpen(item) }
+                            .clickable { onOpen(item.path, item.mime) }
                             .padding(horizontal = 24.dp, vertical = 18.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(item.name, color = ArcColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${NetUtils.formatBytes(item.size)} • From ${item.fromName}", color = ArcColors.TextMuted, fontSize = 14.sp)
+                            Text("${NetUtils.formatBytes(item.size)} • ${item.fromName}", color = ArcColors.TextMuted, fontSize = 14.sp)
                         }
                         Icon(ArcIcons.Play, contentDescription = "Open", tint = ArcColors.Cyan, modifier = Modifier.size(30.dp))
                     }
@@ -544,8 +581,69 @@ private fun TvInboxStage(state: ArcDropState, onOpen: (InboxItem) -> Unit, onAdd
 }
 
 @Composable
-private fun TvSettingsStage(state: ArcDropState, controller: ArcDropController) {
+private fun TvHistoryStage(state: ArcDropState, onOpen: (String, String) -> Unit, onClear: () -> Unit) {
+    var filter by remember { mutableIntStateOf(0) } // 0 All, 1 Sent, 2 Received
+    val items = state.history.filter {
+        when (filter) {
+            1 -> it.direction == "send"
+            2 -> it.direction == "receive"
+            else -> true
+        }
+    }
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Transfer History", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
+            if (state.history.isNotEmpty()) {
+                TvActionButton("Clear History", ArcIcons.Delete) { onClear() }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            TvActionButton("All", if (filter == 0) ArcIcons.CheckCircle else ArcIcons.History) { filter = 0 }
+            TvActionButton("Sent", if (filter == 1) ArcIcons.CheckCircle else ArcIcons.Upload) { filter = 1 }
+            TvActionButton("Received", if (filter == 2) ArcIcons.CheckCircle else ArcIcons.Download) { filter = 2 }
+        }
+        if (items.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(24.dp)).background(ArcColors.Surface).border(1.dp, ArcColors.Border, RoundedCornerShape(24.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("No transfers recorded yet.", color = ArcColors.TextMuted, fontSize = 19.sp)
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(items, key = { it.id }) { h ->
+                    var focused by remember { mutableStateOf(false) }
+                    val scale by animateFloatAsState(if (focused) 1.02f else 1f, label = "histScale")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .scale(scale)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (focused) ArcColors.SurfaceElevated else ArcColors.Surface)
+                            .border(if (focused) 2.5.dp else 1.dp, if (focused) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(20.dp))
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .clickable { if (h.path.isNotBlank()) onOpen(h.path, h.mime) }
+                            .padding(horizontal = 24.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(h.fileName, color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${h.direction.uppercase()} • ${h.status.uppercase()} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}", color = ArcColors.TextMuted, fontSize = 14.sp)
+                        }
+                        if (h.path.isNotBlank()) {
+                            Icon(ArcIcons.Play, contentDescription = "Open", tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvSettingsStage(state: ArcDropState, controller: ArcDropController, onPickFolder: () -> Unit) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("TV Settings", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Theme:", color = ArcColors.TextMuted, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -553,26 +651,23 @@ private fun TvSettingsStage(state: ArcDropState, controller: ArcDropController) 
                 val active = state.themeMode == mode
                 TvActionButton(
                     label = if (active) "${mode.label} (Active)" else mode.label,
-                    icon = if (active) ArcIcons.CheckCircle else ArcIcons.Settings,
+                    icon = if (active) ArcIcons.CheckCircle else ArcIcons.Sun,
                     onClick = { controller.setThemeMode(mode) }
                 )
             }
         }
         TvToggleTile(
             title = "Accepting incoming files",
-            subtitle = "Allow phones and computers to discover and beam to this TV.",
+            subtitle = "Allow phones and computers to discover and send files to this TV.",
             enabled = state.accepting,
             onToggle = { controller.setAccepting(!state.accepting) }
         )
         TvToggleTile(
             title = "Auto-accept on Wi-Fi",
-            subtitle = "Skip the remote confirmation prompt for quick sofa beams.",
+            subtitle = "Skip the remote confirmation prompt for quick sofa transfers.",
             enabled = state.autoAccept,
             onToggle = { controller.setAutoAccept(!state.autoAccept) }
         )
-        TvActionTile("Rotate Pairing PIN (Current: ${state.pin})", "Invalidate old PINs and generate a fresh 4-digit code.") {
-            controller.rotatePin()
-        }
         val isPublic = state.downloadDir.contains("/Download/ArcDrop") && !state.downloadDir.contains("/Android/data/")
         Column(
             modifier = Modifier
@@ -580,25 +675,17 @@ private fun TvSettingsStage(state: ArcDropState, controller: ArcDropController) 
                 .clip(RoundedCornerShape(20.dp))
                 .background(ArcColors.Surface)
                 .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
-                .padding(horizontal = 24.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Download Folder", color = ArcColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            Text(state.downloadDir, color = ArcColors.TextMuted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                TvActionButton(
-                    label = if (!isPublic) "App Folder (Active)" else "App Folder",
-                    icon = if (!isPublic) ArcIcons.CheckCircle else ArcIcons.Folder,
-                    onClick = { controller.setDownloadDir(false) }
-                )
-                TvActionButton(
-                    label = if (isPublic) "Public Downloads (Active)" else "Public Downloads",
-                    icon = if (isPublic) ArcIcons.CheckCircle else ArcIcons.Folder,
-                    onClick = { controller.setDownloadDir(true) }
-                )
+            Text("Download Folder", color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Text(state.downloadDir, color = ArcColors.TextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvActionButton("Choose Folder", ArcIcons.Folder) { onPickFolder() }
+                TvActionButton(if (!isPublic) "App Folder ✓" else "App Folder", ArcIcons.Folder) { controller.setDownloadDir(false) }
+                TvActionButton(if (isPublic) "Public Downloads ✓" else "Public Downloads", ArcIcons.Folder) { controller.setDownloadDir(true) }
             }
         }
-        Text("TRUSTED DEVICES: ${state.trustedDevices.size}", color = ArcColors.TextMuted, fontSize = 14.sp, letterSpacing = 1.sp, modifier = Modifier.padding(top = 6.dp))
     }
 }
 
@@ -703,20 +790,28 @@ private fun TvActionTile(title: String, subtitle: String, onClick: () -> Unit) {
     }
 }
 
-private fun openOnTv(context: Context, item: InboxItem) {
-    val file = File(item.path)
-    if (!file.exists()) {
-        Toast.makeText(context, "File not found on TV storage", Toast.LENGTH_SHORT).show()
+private fun openPathOnTv(context: Context, path: String, mime: String) {
+    if (path.isBlank()) {
+        Toast.makeText(context, "File location unavailable", Toast.LENGTH_SHORT).show()
         return
     }
     runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = if (path.startsWith("content://")) {
+            android.net.Uri.parse(path)
+        } else {
+            val file = File(path)
+            if (!file.exists()) {
+                Toast.makeText(context, "File not found on TV storage", Toast.LENGTH_SHORT).show()
+                return
+            }
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, item.mime)
+            setDataAndType(uri, mime.ifBlank { "*/*" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(intent)
     }.onFailure {
-        Toast.makeText(context, "No TV app available to open ${item.name}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "No TV app available to open this file", Toast.LENGTH_SHORT).show()
     }
 }

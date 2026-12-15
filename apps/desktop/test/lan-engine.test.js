@@ -93,10 +93,19 @@ test('end-to-end pairing, streaming transfer with SHA-256, collision naming, and
     assert.equal(receiver.state.clipboard[0].isUrl, true);
     assert.equal(receiver.state.clipboard[0].text, 'https://example.com/arcdrop');
 
+    // Sending a folder recursively expands and transfers all files inside
+    const subFolder = path.join(dirA, 'my-folder');
+    fs.mkdirSync(subFolder, { recursive: true });
+    fs.writeFileSync(path.join(subFolder, 'a.txt'), 'alpha');
+    fs.writeFileSync(path.join(subFolder, 'b.txt'), 'beta');
+    const folderResults = await sender.sendFiles(pairedPeer.id, [subFolder]);
+    assert.equal(folderResults.length, 2);
+
     // Receive / pull file back from TV to sender (Desktop/Mobile Receive button flow)
     const tvFiles = await sender.listPeerFiles(pairedPeer.id);
-    assert.ok(tvFiles.length >= 1);
-    const pulled = await sender.receiveFilesFromPeer(pairedPeer.id, [tvFiles[0]]);
+    const clipEntry = tvFiles.find(f => f.name === 'sample-clip.bin');
+    assert.ok(clipEntry);
+    const pulled = await sender.receiveFilesFromPeer(pairedPeer.id, [clipEntry]);
     assert.equal(pulled.length, 1);
     assert.equal(pulled[0].sha256, expectedSha);
     assert.equal(fs.readFileSync(pulled[0].path).length, payload.length);

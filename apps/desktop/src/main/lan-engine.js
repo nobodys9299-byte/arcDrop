@@ -59,8 +59,112 @@ class ArcDropEngine extends EventEmitter {
     this.peers = new Map(); // id -> peer object
     this.sessions = new Map(); // sessionId -> incoming session
     this.transfers = new Map(); // transferId -> active/recent transfer item
+    this.activeControls = new Map(); // transferId -> { abort() }
+    this.retryMeta = new Map(); // transferId -> retry descriptor
     this.sharedFiles = new Map(); // fileId -> { fullPath, name, size, mime, fromName, receivedAt, sha256 }
     this.started = false;
+  }
+
+  _expandPaths(inputPaths = []) {
+    const files = [];
+    const seen = new Set();
+    const walk = (target) => {
+      if (!target) return;
+      let stat;
+      try { stat = fs.statSync(target); } catch { return; }
+      if (stat.isFile()) {
+        const abs = path.resolve(target);
+        if (!seen.has(abs)) {
+          seen.add(abs);
+          files.push(abs);
+        }
+      } else if (stat.isDirectory()) {
+        let entries = [];
+        try { entries = fs.readdirSync(target, { withFileTypes: true }); } catch { return; }
+        for (const ent of entries) {
+          if (ent.name.startsWith('.')) continue;
+          walk(path.join(target, ent.name));
+        }
+      }
+    };
+    for (const p of inputPaths) walk(p);
+    return files;
+  }
+
+  cancelTransfer(transferId) {
+    const ctrl = this.activeControls.get(transferId);
+    if (ctrl) {
+      try { ctrl.abort(); } catch { /* ignore */ }
+    }
+    const t = this.transfers.get(transferId);
+    if (t && t.status === 'active') {
+      t.status = 'cancelled';
+      t.error = 'Cancelled';
+      t.retryAvailable = this.retryMeta.has(transferId);
+      t.updatedAt = Date.now();
+      this._emitState();
+      return true;
+    }
+    return false;
+  }
+
+  cancelAllTransfers() {
+    let count = 0;
+    for (const [id, t] of this.transfers.entries()) {
+      if (t.status === 'active') {
+        this.cancelTransfer(id);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  clearCompletedTransfers() {
+    for (const [id, t] of this.transfers.entries()) {
+      if (t.status === 'completed') {
+        this.transfers.delete(id);
+        this.retryMeta.delete(id);
+      }
+    }
+    this._emitState();
+  }
+
+  deleteHistoryItem(id) {
+    this.state.history = this.state.history.filter(h => h.id !== id);
+    this._saveState();
+    this._emitState();
+  }
+
+  async retryTransfer(transferId) {
+    const meta = this.retryMeta.get(transferId);
+    if (!meta) throw new Error('Original file is no longer available to resend');
+    this.transfers.delete(transferId);
+    this.retryMeta.delete(transferId);
+    this._emitState();
+    if (meta.kind === 'send') {
+      return this.sendFiles(meta.peerId, [meta.filePath]);
+    }
+    if (meta.kind === 'receive') {
+      return this.receiveFilesFromPeer(meta.peerId, [meta.remoteItem]);
+    }
+  }
+
+  async retryAllFailed() {
+    const jobs = [];
+    for (const [id, t] of Array.from(this.transfers.entries())) {
+      if ((t.status === 'failed' || t.status === 'cancelled') && this.retryMeta.has(id)) {
+        jobs.push({ id, meta: this.retryMeta.get(id) });
+        this.transfers.delete(id);
+        this.retryMeta.delete(id);
+      }
+    }
+    this._emitState();
+    for (const j of jobs) {
+      try {
+        if (j.meta.kind === 'send') await this.sendFiles(j.meta.peerId, [j.meta.filePath]);
+        if (j.meta.kind === 'receive') await this.receiveFilesFromPeer(j.meta.peerId, [j.meta.remoteItem]);
+      } catch { /* individual error already surfaced in transfer row */ }
+    }
   }
 
   _loadState(options) {
@@ -639,6 +743,14 @@ class ArcDropEngine extends EventEmitter {
       this.transfers.set(transferId, transfer);
       this._emitState();
 
+      let cancelled = false;
+      this.activeControls.set(transferId, {
+        abort: () => {
+          cancelled = true;
+          try { req.destroy(new Error('Cancelled by user')); } catch { /* ignore */ }
+        }
+      });
+
       await new Promise((resolve, reject) => {
         const out = fs.createWriteStream(partPath, { highWaterMark: 1024 * 1024 });
         let failed = false;
@@ -646,16 +758,18 @@ class ArcDropEngine extends EventEmitter {
         const fail = (err) => {
           if (failed) return;
           failed = true;
+          this.activeControls.delete(transferId);
           out.destroy();
           fs.unlink(partPath, () => {});
-          transfer.status = 'failed';
-          transfer.error = err.message;
+          transfer.status = cancelled ? 'cancelled' : 'failed';
+          transfer.error = cancelled ? 'Cancelled' : err.message;
           transfer.updatedAt = Date.now();
           this._emitState();
           reject(err);
         };
 
         req.on('data', (chunk) => {
+          if (cancelled) return fail(new Error('Cancelled by user'));
           receivedBytes += chunk.length;
           if (receivedBytes > MAX_FILE_SIZE) {
             req.destroy();
@@ -681,6 +795,7 @@ class ArcDropEngine extends EventEmitter {
         out.on('error', fail);
         out.on('finish', () => {
           if (failed) return;
+          this.activeControls.delete(transferId);
           fs.rename(partPath, fullPath, (renameErr) => {
             if (renameErr) return fail(renameErr);
             resolve();
@@ -971,8 +1086,10 @@ class ArcDropEngine extends EventEmitter {
         updatedAt: startedAt
       };
       this.transfers.set(transferId, transfer);
+      this.retryMeta.set(transferId, { kind: 'receive', peerId: peer.id, remoteItem: item });
       this._emitState();
 
+      let cancelled = false;
       const qs = token ? `?token=${encodeURIComponent(token)}` : '';
       const req = http.request({
         hostname: peer.host,
@@ -984,8 +1101,10 @@ class ArcDropEngine extends EventEmitter {
       }, (res) => {
         if (res.statusCode !== 200) {
           res.resume();
+          this.activeControls.delete(transferId);
           transfer.status = 'failed';
           transfer.error = `HTTP ${res.statusCode}`;
+          transfer.retryAvailable = true;
           transfer.updatedAt = Date.now();
           this._emitState();
           return reject(new Error(`Download failed (HTTP ${res.statusCode})`));
@@ -1000,15 +1119,18 @@ class ArcDropEngine extends EventEmitter {
         const fail = (err) => {
           if (failed) return;
           failed = true;
+          this.activeControls.delete(transferId);
           out.destroy();
           fs.unlink(partPath, () => {});
-          transfer.status = 'failed';
-          transfer.error = err.message;
+          transfer.status = cancelled ? 'cancelled' : 'failed';
+          transfer.error = cancelled ? 'Cancelled' : err.message;
+          transfer.retryAvailable = true;
           transfer.updatedAt = Date.now();
           this._emitState();
           reject(err);
         };
         res.on('data', (chunk) => {
+          if (cancelled) return fail(new Error('Cancelled by user'));
           receivedBytes += chunk.length;
           hash.update(chunk);
           const now = Date.now();
@@ -1028,6 +1150,7 @@ class ArcDropEngine extends EventEmitter {
         out.on('error', fail);
         out.on('finish', () => {
           if (failed) return;
+          this.activeControls.delete(transferId);
           fs.rename(partPath, fullPath, (renameErr) => {
             if (renameErr) return fail(renameErr);
             const sha256 = hash.digest('hex');
@@ -1076,12 +1199,20 @@ class ArcDropEngine extends EventEmitter {
         });
         res.pipe(out);
       });
+      this.activeControls.set(transferId, {
+        abort: () => {
+          cancelled = true;
+          try { req.destroy(new Error('Cancelled by user')); } catch { /* ignore */ }
+        }
+      });
       req.on('socket', (sock) => {
         try { sock.setNoDelay(true); } catch { /* ignore */ }
       });
       req.on('error', (err) => {
-        transfer.status = 'failed';
-        transfer.error = err.message;
+        this.activeControls.delete(transferId);
+        transfer.status = cancelled ? 'cancelled' : 'failed';
+        transfer.error = cancelled ? 'Cancelled' : err.message;
+        transfer.retryAvailable = true;
         transfer.updatedAt = Date.now();
         this._emitState();
         reject(err);
@@ -1109,8 +1240,8 @@ class ArcDropEngine extends EventEmitter {
   async sendFiles(peerId, filePaths, options = {}) {
     const peer = this.peers.get(peerId);
     if (!peer) throw new Error('Peer is no longer reachable');
-    const uniquePaths = (filePaths || []).filter(p => p && fs.existsSync(p) && fs.statSync(p).isFile());
-    if (uniquePaths.length === 0) throw new Error('No readable files selected');
+    const uniquePaths = this._expandPaths(filePaths);
+    if (uniquePaths.length === 0) throw new Error('No files found inside selection');
 
     const files = uniquePaths.map((fullPath, idx) => {
       const stat = fs.statSync(fullPath);
@@ -1138,7 +1269,7 @@ class ArcDropEngine extends EventEmitter {
     const deadline = Date.now() + 65000;
 
     while (status === 'pending' && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 500));
+      await new Promise(r => setTimeout(r, 400));
       const poll = await this._httpRequestJson(peer.host, peer.port, 'GET', `/api/v1/session/${encodeURIComponent(sessionId)}`, undefined, 5000);
       status = poll.data?.status;
       uploadToken = poll.data?.uploadToken || uploadToken;
@@ -1161,41 +1292,67 @@ class ArcDropEngine extends EventEmitter {
         totalBytes: file.size,
         transferredBytes: 0,
         speedBps: 0,
+        etaSeconds: 0,
         progress: 0,
         status: 'active',
         updatedAt: startedAt
       };
       this.transfers.set(transferId, transfer);
+      this.retryMeta.set(transferId, { kind: 'send', peerId: peer.id, filePath: file.fullPath });
       this._emitState();
 
-      const res = await this._uploadSingleFile(peer, sessionId, file, uploadToken, transfer, startedAt);
-      results.push(res);
+      try {
+        const res = await this._uploadSingleFile(peer, sessionId, file, uploadToken, transfer, startedAt);
+        results.push(res);
 
-      const now = Date.now();
-      this.state.history.unshift({
-        id: crypto.randomUUID(),
-        direction: 'send',
-        fileName: file.name,
-        size: file.size,
-        peerName: peer.name,
-        peerType: peer.type,
-        path: file.fullPath,
-        sha256: res.sha256 || '',
-        status: 'completed',
-        timestamp: now
-      });
-      this.state.history = this.state.history.slice(0, 120);
-      this._saveState();
-      this._emitState();
+        const now = Date.now();
+        this.state.history.unshift({
+          id: crypto.randomUUID(),
+          direction: 'send',
+          fileName: file.name,
+          size: file.size,
+          peerName: peer.name,
+          peerType: peer.type,
+          path: file.fullPath,
+          sha256: res.sha256 || '',
+          status: 'completed',
+          timestamp: now
+        });
+        this.state.history = this.state.history.slice(0, 120);
+        this._saveState();
+        this._emitState();
+      } catch (err) {
+        const now = Date.now();
+        this.state.history.unshift({
+          id: crypto.randomUUID(),
+          direction: 'send',
+          fileName: file.name,
+          size: file.size,
+          peerName: peer.name,
+          peerType: peer.type,
+          path: file.fullPath,
+          sha256: '',
+          status: transfer.status === 'cancelled' ? 'cancelled' : 'failed',
+          timestamp: now
+        });
+        this.state.history = this.state.history.slice(0, 120);
+        this._saveState();
+        this._emitState();
+      }
     }
 
     await this._httpRequestJson(peer.host, peer.port, 'POST', `/api/v1/session/${encodeURIComponent(sessionId)}/complete`, {}, 5000).catch(() => {});
-    this.emit('toast', { kind: 'success', message: `Sent ${results.length} file(s) to ${peer.name}` });
+    if (results.length === files.length) {
+      this.emit('toast', { kind: 'success', message: `Sent ${results.length} file(s) to ${peer.name}` });
+    } else {
+      this.emit('toast', { kind: 'error', message: `Sent ${results.length}/${files.length} — click Resend on stopped file(s)` });
+    }
     return results;
   }
 
   _uploadSingleFile(peer, sessionId, file, uploadToken, transfer, startedAt) {
     return new Promise((resolve, reject) => {
+      let cancelled = false;
       const qs = new URLSearchParams({
         sessionId,
         fileId: file.id,
@@ -1219,11 +1376,13 @@ class ArcDropEngine extends EventEmitter {
         const chunks = [];
         res.on('data', c => chunks.push(c));
         res.on('end', () => {
+          this.activeControls.delete(transfer.id);
           try {
             const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             if (res.statusCode !== 200 || !parsed.ok) {
-              transfer.status = 'failed';
-              transfer.error = parsed.error || `HTTP ${res.statusCode}`;
+              transfer.status = cancelled ? 'cancelled' : 'failed';
+              transfer.error = cancelled ? 'Cancelled' : (parsed.error || `HTTP ${res.statusCode}`);
+              transfer.retryAvailable = true;
               transfer.updatedAt = Date.now();
               this._emitState();
               return reject(new Error(transfer.error));
@@ -1231,6 +1390,7 @@ class ArcDropEngine extends EventEmitter {
             const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
             transfer.transferredBytes = file.size;
             transfer.speedBps = Math.round(file.size / elapsed);
+            transfer.etaSeconds = 0;
             transfer.progress = 1;
             transfer.status = 'completed';
             transfer.updatedAt = Date.now();
@@ -1242,9 +1402,20 @@ class ArcDropEngine extends EventEmitter {
         });
       });
 
+      const stream = fs.createReadStream(file.fullPath, { highWaterMark: 1024 * 1024 });
+      this.activeControls.set(transfer.id, {
+        abort: () => {
+          cancelled = true;
+          try { stream.destroy(); } catch { /* ignore */ }
+          try { req.destroy(new Error('Cancelled by user')); } catch { /* ignore */ }
+        }
+      });
+
       req.on('error', (err) => {
-        transfer.status = 'failed';
-        transfer.error = err.message;
+        this.activeControls.delete(transfer.id);
+        transfer.status = cancelled ? 'cancelled' : 'failed';
+        transfer.error = cancelled ? 'Cancelled' : err.message;
+        transfer.retryAvailable = true;
         transfer.updatedAt = Date.now();
         this._emitState();
         reject(err);
@@ -1255,8 +1426,8 @@ class ArcDropEngine extends EventEmitter {
       req.on('socket', (sock) => {
         try { sock.setNoDelay(true); } catch { /* ignore */ }
       });
-      const stream = fs.createReadStream(file.fullPath, { highWaterMark: 1024 * 1024 });
       stream.on('data', (chunk) => {
+        if (cancelled) return;
         sent += chunk.length;
         const now = Date.now();
         if (now - lastEmit >= 100) {
@@ -1272,6 +1443,7 @@ class ArcDropEngine extends EventEmitter {
         }
       });
       stream.on('error', (err) => {
+        this.activeControls.delete(transfer.id);
         req.destroy(err);
         reject(err);
       });

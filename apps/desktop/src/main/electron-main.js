@@ -124,8 +124,15 @@ function registerIpc() {
   });
   ipcMain.handle('arcdrop:pick-files', async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
-      title: 'Select files to beam',
+      title: 'Select files to send',
       properties: ['openFile', 'multiSelections']
+    });
+    return res.canceled ? [] : res.filePaths;
+  });
+  ipcMain.handle('arcdrop:pick-send-folder', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select folder to send',
+      properties: ['openDirectory']
     });
     return res.canceled ? [] : res.filePaths;
   });
@@ -138,6 +145,26 @@ function registerIpc() {
   });
   ipcMain.handle('arcdrop:send-files', async (_e, { peerId, filePaths, pin }) => {
     return engine.sendFiles(peerId, filePaths, { pin });
+  });
+  ipcMain.handle('arcdrop:cancel-transfer', (_e, transferId) => {
+    return engine.cancelTransfer(transferId);
+  });
+  ipcMain.handle('arcdrop:cancel-all', () => {
+    return engine.cancelAllTransfers();
+  });
+  ipcMain.handle('arcdrop:retry-transfer', async (_e, transferId) => {
+    return engine.retryTransfer(transferId);
+  });
+  ipcMain.handle('arcdrop:retry-all', async () => {
+    return engine.retryAllFailed();
+  });
+  ipcMain.handle('arcdrop:clear-completed-transfers', () => {
+    engine.clearCompletedTransfers();
+    return true;
+  });
+  ipcMain.handle('arcdrop:delete-history-item', (_e, id) => {
+    engine.deleteHistoryItem(id);
+    return true;
   });
   ipcMain.handle('arcdrop:list-peer-files', async (_e, peerId) => {
     return engine.listPeerFiles(peerId);

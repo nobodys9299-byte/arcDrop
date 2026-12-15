@@ -91,6 +91,12 @@ async function main() {
           case 'update-settings': return sendJson(res, 200, engine.updateSettings(body));
           case 'remove-trusted': engine.removeTrustedDevice(body.deviceId); return sendJson(res, 200, { ok: true });
           case 'clear-history': engine.clearHistory(); return sendJson(res, 200, { ok: true });
+          case 'delete-history-item': engine.deleteHistoryItem(body.id); return sendJson(res, 200, { ok: true });
+          case 'cancel-transfer': return sendJson(res, 200, { ok: engine.cancelTransfer(body.id) });
+          case 'cancel-all': return sendJson(res, 200, { count: engine.cancelAllTransfers() });
+          case 'retry-transfer': return sendJson(res, 200, await engine.retryTransfer(body.id));
+          case 'retry-all': await engine.retryAllFailed(); return sendJson(res, 200, { ok: true });
+          case 'clear-completed-transfers': engine.clearCompletedTransfers(); return sendJson(res, 200, { ok: true });
           case 'clear-clipboard': engine.clearClipboard(); return sendJson(res, 200, { ok: true });
           case 'open-folder': {
             const target = body.dirPath || engine.state.downloadDir;

@@ -228,7 +228,15 @@ private fun ArcDropMobileApp(
             topBar = {
                 MobileTopBar(
                     state = state,
-                    onRefresh = { controller.triggerDiscovery() }
+                    onRefresh = { controller.triggerDiscovery() },
+                    onCycleTheme = {
+                        val next = when (state.themeMode) {
+                            AppThemeMode.DARK -> AppThemeMode.LIGHT
+                            AppThemeMode.LIGHT -> AppThemeMode.AMOLED
+                            AppThemeMode.AMOLED -> AppThemeMode.DARK
+                        }
+                        controller.setThemeMode(next)
+                    }
                 )
             },
             bottomBar = {
@@ -248,6 +256,10 @@ private fun ArcDropMobileApp(
                         onPickFiles = { filePicker.launch(arrayOf("*/*")) },
                         onClearStaged = { stagedUris.clear() },
                         onClearTransfers = { controller.clearTransfers() },
+                        onCancelTransfer = { controller.cancelTransfer(it) },
+                        onCancelAll = { controller.cancelAllTransfers() },
+                        onRetryTransfer = { controller.retryTransfer(it) },
+                        onRetryAll = { controller.retryAllFailed() },
                         onSendToPeer = { peer ->
                             if (stagedUris.isNotEmpty()) {
                                 val toSend = stagedUris.toList()
@@ -399,7 +411,7 @@ private fun ArcDropMobileApp(
 }
 
 @Composable
-private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit) {
+private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit, onCycleTheme: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -408,26 +420,40 @@ private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
             ArcDropLogoMark(size = 34.dp)
             Column {
                 Text("ArcDrop", color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Text(
                     if (state.serverReady) "${state.host}:${state.port} • PIN ${state.pin}" else "Starting LAN…",
                     color = ArcColors.TextMuted,
-                    fontSize = 11.sp
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
-        IconButton(
-            onClick = onRefresh,
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(ArcColors.Surface)
-                .border(1.dp, ArcColors.Border, CircleShape)
-        ) {
-            Icon(ArcIcons.Refresh, contentDescription = "Scan Wi-Fi", tint = ArcColors.Cyan)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IconButton(
+                onClick = onCycleTheme,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(ArcColors.Surface)
+                    .border(1.dp, ArcColors.Border, CircleShape)
+            ) {
+                Icon(ArcIcons.Sun, contentDescription = "Switch Theme", tint = ArcColors.Cyan)
+            }
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(ArcColors.Surface)
+                    .border(1.dp, ArcColors.Border, CircleShape)
+            ) {
+                Icon(ArcIcons.Refresh, contentDescription = "Scan Wi-Fi", tint = ArcColors.Cyan)
+            }
         }
     }
 }
@@ -486,15 +512,24 @@ private fun SendTab(
     onPickFiles: () -> Unit,
     onClearStaged: () -> Unit,
     onClearTransfers: () -> Unit,
+    onCancelTransfer: (String) -> Unit,
+    onCancelAll: () -> Unit,
+    onRetryTransfer: (String) -> Unit,
+    onRetryAll: () -> Unit,
     onSendToPeer: (PeerDevice) -> Unit,
     onOpenScan: () -> Unit,
     onReceiveFromPeer: (PeerDevice) -> Unit
 ) {
+    var showAllTransfers by remember { mutableStateOf(false) }
+    val activeCount = state.transfers.count { it.status == "active" }
+    val failedCount = state.transfers.count { (it.status == "failed" || it.status == "cancelled") && it.retryAvailable }
+    val visibleTransfers = if (showAllTransfers) state.transfers else state.transfers.take(4)
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Show active / recent transfers prominently with progress bar & live speed
+        // Show ALL active / failed / recent transfers with Cancel & Resend actions
         if (state.transfers.isNotEmpty()) {
             item {
                 Row(
@@ -503,24 +538,63 @@ private fun SendTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "TRANSFERS",
+                        "TRANSFERS (${state.transfers.size})",
                         color = ArcColors.Cyan,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.sp
                     )
-                    if (state.transfers.any { it.status != "active" }) {
-                        Text(
-                            "Clear done",
-                            color = ArcColors.TextMuted,
-                            fontSize = 12.sp,
-                            modifier = Modifier.clickable { onClearTransfers() }
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (activeCount > 0) {
+                            Text(
+                                "Cancel All",
+                                color = ArcColors.Danger,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { onCancelAll() }
+                            )
+                        }
+                        if (failedCount > 0) {
+                            Text(
+                                "Resend All ($failedCount)",
+                                color = ArcColors.Cyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { onRetryAll() }
+                            )
+                        }
+                        if (state.transfers.any { it.status == "completed" }) {
+                            Text(
+                                "Clear",
+                                color = ArcColors.TextMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier.clickable { onClearTransfers() }
+                            )
+                        }
                     }
                 }
             }
-            items(state.transfers.take(6), key = { it.id }) { t ->
-                TransferSpeedCard(t)
+            items(visibleTransfers, key = { it.id }) { t ->
+                TransferSpeedCard(
+                    t = t,
+                    onCancel = { onCancelTransfer(t.id) },
+                    onRetry = { onRetryTransfer(t.id) }
+                )
+            }
+            if (state.transfers.size > 4) {
+                item {
+                    OutlinedButton(
+                        onClick = { showAllTransfers = !showAllTransfers },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            if (showAllTransfers) "Show fewer" else "Show all ${state.transfers.size} files",
+                            color = ArcColors.Cyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
 
@@ -628,14 +702,18 @@ private fun SendTab(
 }
 
 @Composable
-private fun TransferSpeedCard(t: TransferProgress) {
+private fun TransferSpeedCard(
+    t: TransferProgress,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit
+) {
     val pct = (t.progress * 100).toInt().coerceIn(0, 100)
-    val speedText = if (t.speedBps > 0L) NetUtils.formatSpeed(t.speedBps) else "Calculating…"
+    val speedText = if (t.speedBps > 0L) NetUtils.formatSpeed(t.speedBps) else "Starting…"
     val remaining = (t.totalBytes - t.transferredBytes).coerceAtLeast(0L)
     val etaText = if (t.status == "active") NetUtils.formatEta(remaining, t.speedBps) else ""
     val barColor = when (t.status) {
         "completed" -> ArcColors.Success
-        "failed" -> ArcColors.Danger
+        "failed", "cancelled" -> ArcColors.Danger
         else -> ArcColors.Cyan
     }
 
@@ -668,6 +746,7 @@ private fun TransferSpeedCard(t: TransferProgress) {
                 Text(
                     when (t.status) {
                         "completed" -> "Done • $speedText"
+                        "cancelled" -> "Cancelled"
                         "failed" -> "Failed"
                         else -> speedText
                     },
@@ -685,25 +764,44 @@ private fun TransferSpeedCard(t: TransferProgress) {
             trackColor = ArcColors.Border
         )
 
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             val dir = if (t.direction == "send") "To" else "From"
             val bytesLabel = if (t.totalBytes > 0L) {
                 "${NetUtils.formatBytes(t.transferredBytes)} / ${NetUtils.formatBytes(t.totalBytes)}"
             } else {
                 NetUtils.formatBytes(t.transferredBytes)
             }
-            Text("$dir ${t.peerName} • $bytesLabel", color = ArcColors.TextMuted, fontSize = 11.5.sp)
-            Text(
-                when {
-                    t.status == "failed" -> t.error ?: "Error"
-                    t.status == "completed" -> "100%"
-                    etaText.isNotEmpty() -> "$pct% • $etaText"
-                    else -> "$pct%"
-                },
-                color = if (t.status == "failed") ArcColors.Danger else ArcColors.TextPrimary,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+            Text("$dir ${t.peerName} • $bytesLabel", color = ArcColors.TextMuted, fontSize = 11.5.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            when {
+                t.status == "active" -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (etaText.isNotEmpty()) "$pct% • $etaText" else "$pct%", color = ArcColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ArcColors.Danger.copy(alpha = 0.18f))
+                                .clickable { onCancel() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text("Cancel", color = ArcColors.Danger, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                (t.status == "failed" || t.status == "cancelled") && t.retryAvailable -> {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ArcColors.Cyan.copy(alpha = 0.18f))
+                            .clickable { onRetry() }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(if (t.direction == "send") "Resend" else "Retry", color = ArcColors.Cyan, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                else -> {
+                    Text(if (t.status == "completed") "100%" else (t.error ?: ""), color = if (t.status == "completed") ArcColors.TextPrimary else ArcColors.Danger, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 }
@@ -1007,11 +1105,12 @@ private fun PairTab(
 private fun ActivityTab(state: ArcDropState, controller: ArcDropController) {
     val context = LocalContext.current
     var mode by remember { mutableIntStateOf(0) } // 0 inbox, 1 history
+    var histFilter by remember { mutableIntStateOf(0) } // 0 all, 1 sent, 2 received
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Inbox (${state.inbox.size})", "History").forEachIndexed { i, title ->
+                listOf("Inbox (${state.inbox.size})", "History (${state.history.size})").forEachIndexed { i, title ->
                     Surface(
                         color = if (mode == i) ArcColors.Indigo.copy(alpha = 0.28f) else ArcColors.Surface,
                         shape = RoundedCornerShape(99.dp),
@@ -1035,7 +1134,7 @@ private fun ActivityTab(state: ArcDropState, controller: ArcDropController) {
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(ArcColors.Surface)
                                 .border(1.dp, ArcColors.Border, RoundedCornerShape(16.dp))
-                                .clickable { openInboxItem(context, item) }
+                                .clickable { openPathOrUri(context, item.path, item.mime) }
                                 .padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1049,29 +1148,59 @@ private fun ActivityTab(state: ArcDropState, controller: ArcDropController) {
                 }
             }
             1 -> {
-                if (state.history.isEmpty()) {
-                    item { EmptyCard("No history yet", "Completed transfers are logged here.") }
-                } else {
-                    item {
-                        TextButton(onClick = { controller.clearHistory() }) {
-                            Text("Clear History", color = ArcColors.Cyan)
+                item {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("All", "Sent", "Received").forEachIndexed { idx, lbl ->
+                                Surface(
+                                    color = if (histFilter == idx) ArcColors.Cyan.copy(alpha = 0.2f) else ArcColors.Surface,
+                                    shape = RoundedCornerShape(99.dp),
+                                    modifier = Modifier.clickable { histFilter = idx }.border(1.dp, if (histFilter == idx) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(99.dp))
+                                ) {
+                                    Text(lbl, color = if (histFilter == idx) ArcColors.Cyan else ArcColors.TextMuted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
+                                }
+                            }
+                        }
+                        if (state.history.isNotEmpty()) {
+                            TextButton(onClick = { controller.clearHistory() }) {
+                                Text("Clear", color = ArcColors.Danger, fontSize = 12.sp)
+                            }
                         }
                     }
-                    items(state.history, key = { it.id }) { h ->
+                }
+                val filtered = state.history.filter {
+                    when (histFilter) {
+                        1 -> it.direction == "send"
+                        2 -> it.direction == "receive"
+                        else -> true
+                    }
+                }
+                if (filtered.isEmpty()) {
+                    item { EmptyCard("No history yet", "Sent, received, and cancelled transfers appear here.") }
+                } else {
+                    items(filtered, key = { it.id }) { h ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(ArcColors.Surface)
                                 .border(1.dp, ArcColors.Border, RoundedCornerShape(14.dp))
-                                .padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .clickable { if (h.path.isNotBlank()) openPathOrUri(context, h.path, h.mime) }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(h.fileName, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${h.direction.uppercase()} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
+                                Text("${h.direction.uppercase()} • ${h.status.uppercase()} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}", color = if (h.status == "completed") ArcColors.TextMuted else ArcColors.Danger, fontSize = 11.sp)
                             }
-                            Text(if (h.sha256.isNotEmpty()) h.sha256.take(6).uppercase() else "", color = ArcColors.Success, fontSize = 11.sp)
+                            if (h.path.isNotBlank() && h.direction == "receive" && h.status == "completed") {
+                                IconButton(onClick = { openPathOrUri(context, h.path, h.mime) }) {
+                                    Icon(ArcIcons.OpenInNew, contentDescription = "Open", tint = ArcColors.Cyan, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            IconButton(onClick = { controller.deleteHistoryEntry(h.id) }) {
+                                Icon(ArcIcons.Delete, contentDescription = "Delete", tint = ArcColors.TextMuted, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
                 }
@@ -1165,6 +1294,9 @@ private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
         }
         item {
             val isPublic = state.downloadDir.contains("/Download/ArcDrop") && !state.downloadDir.contains("/Android/data/")
+            val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+                if (treeUri != null) controller.setCustomDownloadTree(treeUri)
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1176,6 +1308,14 @@ private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
             ) {
                 Text("Download Folder", color = ArcColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Text(state.downloadDir, color = ArcColors.TextPrimary, fontSize = 12.sp)
+                Button(
+                    onClick = { folderPicker.launch(null) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ArcColors.Indigo, contentColor = Color.White)
+                ) {
+                    Text("Choose Custom Folder", fontWeight = FontWeight.Bold)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = { controller.setDownloadDir(false) },
@@ -1255,16 +1395,24 @@ private fun arcTextFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedLabelColor = ArcColors.TextMuted
 )
 
-private fun openInboxItem(context: Context, item: InboxItem) {
-    val file = File(item.path)
-    if (!file.exists()) {
-        Toast.makeText(context, "File missing on disk", Toast.LENGTH_SHORT).show()
+private fun openPathOrUri(context: Context, path: String, mime: String) {
+    if (path.isBlank()) {
+        Toast.makeText(context, "File location unavailable", Toast.LENGTH_SHORT).show()
         return
     }
     runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = if (path.startsWith("content://")) {
+            Uri.parse(path)
+        } else {
+            val file = File(path)
+            if (!file.exists()) {
+                Toast.makeText(context, "File missing on disk", Toast.LENGTH_SHORT).show()
+                return
+            }
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, item.mime)
+            setDataAndType(uri, mime.ifBlank { "*/*" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "Open with"))
