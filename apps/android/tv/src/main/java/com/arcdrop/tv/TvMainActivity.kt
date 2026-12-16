@@ -580,13 +580,20 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
             }
         }
 
+        val qrGlowTx = rememberInfiniteTransition(label = "tvQrGlow")
+        val qrGlowAlpha by qrGlowTx.animateFloat(
+            initialValue = 0.28f,
+            targetValue = 0.72f,
+            animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Reverse),
+            label = "tvQrGlowAlpha"
+        )
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .clip(RoundedCornerShape(30.dp))
                 .background(ArcColors.Surface)
-                .border(1.5.dp, ArcColors.Indigo.copy(alpha = 0.45f), RoundedCornerShape(30.dp))
+                .border(2.dp, ArcColors.Cyan.copy(alpha = qrGlowAlpha), RoundedCornerShape(30.dp))
                 .padding(28.dp)
         ) {
             QrCodeCard(content = state.pairUri, size = 240.dp)
@@ -615,7 +622,8 @@ private data class TvHistRow(
     val mime: String,
     val size: Long,
     val direction: String, // send | receive
-    val sub: String,
+    val peerName: String,
+    val status: String,
     val path: String
 )
 
@@ -632,7 +640,7 @@ private fun TvHistoryStage(
         val out = mutableListOf<TvHistRow>()
         val seen = HashSet<String>()
         state.history.forEach { h ->
-            val key = "${h.fileName}:${h.size}:${h.direction}"
+            val key = "${h.fileName}:${h.size}:${h.direction}:${h.peerName}"
             if (seen.add(key)) {
                 out.add(
                     TvHistRow(
@@ -643,7 +651,8 @@ private fun TvHistoryStage(
                         mime = h.mime,
                         size = h.size,
                         direction = h.direction,
-                        sub = "${h.direction.uppercase()} • ${h.status.uppercase()} • ${h.peerName} • ${NetUtils.formatBytes(h.size)}",
+                        peerName = h.peerName,
+                        status = h.status,
                         path = h.path
                     )
                 )
@@ -652,7 +661,7 @@ private fun TvHistoryStage(
         state.inbox.forEach { i ->
             val isSent = i.fromName.startsWith("Shared from ")
             val dir = if (isSent) "send" else "receive"
-            val key = "${i.name}:${i.size}:$dir"
+            val key = "${i.name}:${i.size}:$dir:${i.fromName}"
             if (seen.add(key)) {
                 out.add(
                     TvHistRow(
@@ -663,7 +672,8 @@ private fun TvHistoryStage(
                         mime = i.mime,
                         size = i.size,
                         direction = dir,
-                        sub = "${if (isSent) "SENT" else "RECEIVED"} • ${i.fromName} • ${NetUtils.formatBytes(i.size)}",
+                        peerName = i.fromName,
+                        status = "completed",
                         path = i.path
                     )
                 )
@@ -672,6 +682,8 @@ private fun TvHistoryStage(
         out
     }
 
+    val sentCount = merged.count { it.direction == "send" }
+    val recvCount = merged.count { it.direction == "receive" }
     val visible = merged.filter {
         when (filter) {
             1 -> it.direction == "send"
@@ -680,9 +692,22 @@ private fun TvHistoryStage(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("History", color = ArcColors.TextPrimary, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        // Cinema-style Header
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Transfer History", color = ArcColors.TextPrimary, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold)
+                Text(
+                    "${merged.size} files  •  $sentCount sent  •  $recvCount received",
+                    color = ArcColors.TextMuted,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TvActionButton("Add Files", ArcIcons.Upload) { onAddFiles() }
                 if (state.history.isNotEmpty()) {
@@ -691,54 +716,168 @@ private fun TvHistoryStage(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            TvActionButton("All (${merged.size})", if (filter == 0) ArcIcons.CheckCircle else ArcIcons.History) { filter = 0 }
-            TvActionButton("Sent (${merged.count { it.direction == "send" }})", if (filter == 1) ArcIcons.CheckCircle else ArcIcons.Upload) { filter = 1 }
-            TvActionButton("Received (${merged.count { it.direction == "receive" }})", if (filter == 2) ArcIcons.CheckCircle else ArcIcons.Download) { filter = 2 }
+        // Clean Segmented Pill Filters
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(ArcColors.Surface.copy(alpha = 0.72f))
+                .border(1.dp, ArcColors.Border, RoundedCornerShape(18.dp))
+                .padding(8.dp)
+        ) {
+            val pills = listOf(
+                Triple(0, "All (${merged.size})", ArcIcons.History),
+                Triple(1, "Sent ($sentCount)", ArcIcons.Upload),
+                Triple(2, "Received ($recvCount)", ArcIcons.Download)
+            )
+            pills.forEach { (idx, lbl, icon) ->
+                val selected = filter == idx
+                var focused by remember { mutableStateOf(false) }
+                val scale by animateFloatAsState(if (focused) 1.05f else 1f, label = "pillScale")
+                Row(
+                    modifier = Modifier
+                        .scale(scale)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            when {
+                                focused -> ArcColors.Cyan
+                                selected -> ArcColors.Indigo.copy(alpha = 0.34f)
+                                else -> Color.Transparent
+                            }
+                        )
+                        .border(
+                            width = if (focused) 2.dp else 1.dp,
+                            color = when {
+                                focused -> Color.White
+                                selected -> ArcColors.Cyan.copy(alpha = 0.6f)
+                                else -> Color.Transparent
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .onFocusChanged { focused = it.isFocused }
+                        .focusable()
+                        .clickable { filter = idx }
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        icon,
+                        contentDescription = null,
+                        tint = if (focused) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else if (selected) ArcColors.Cyan else ArcColors.TextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        lbl,
+                        color = if (focused) (if (ArcColors.IsLight) Color.White else ArcColors.Bg) else if (selected) ArcColors.TextPrimary else ArcColors.TextMuted,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
         }
 
         if (visible.isEmpty()) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(RoundedCornerShape(26.dp))
                     .background(ArcColors.Surface)
-                    .border(1.dp, ArcColors.Border, RoundedCornerShape(24.dp)),
-                contentAlignment = Alignment.Center
+                    .border(1.dp, ArcColors.Border, RoundedCornerShape(26.dp)),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
             ) {
-                Text("No files here yet.", color = ArcColors.TextMuted, fontSize = 19.sp)
+                Icon(ArcIcons.History, contentDescription = null, tint = ArcColors.Cyan.copy(alpha = 0.6f), modifier = Modifier.size(46.dp))
+                Text("No transfers here yet", color = ArcColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("Files sent to, received on, or pulled from this TV will appear here.", color = ArcColors.TextMuted, fontSize = 15.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 items(visible, key = { it.id }) { row ->
                     var focused by remember { mutableStateOf(false) }
-                    val scale by animateFloatAsState(if (focused) 1.02f else 1f, label = "histScale")
+                    val scale by animateFloatAsState(if (focused) 1.015f else 1f, label = "histScale")
+                    val isSent = row.direction == "send"
+                    val dirColor = if (isSent) ArcColors.Cyan else ArcColors.Success
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .scale(scale)
-                            .clip(RoundedCornerShape(20.dp))
+                            .clip(RoundedCornerShape(22.dp))
                             .background(if (focused) ArcColors.SurfaceElevated else ArcColors.Surface)
-                            .border(if (focused) 2.5.dp else 1.dp, if (focused) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(20.dp))
+                            .border(
+                                width = if (focused) 2.5.dp else 1.dp,
+                                color = if (focused) ArcColors.Cyan else ArcColors.Border,
+                                shape = RoundedCornerShape(22.dp)
+                            )
                             .onFocusChanged { focused = it.isFocused }
                             .focusable()
                             .clickable { if (row.path.isNotBlank()) onOpen(row.path, row.mime) }
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
+                        // Subtle colored left accent bar
+                        Box(
+                            modifier = Modifier
+                                .width(4.dp)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(dirColor)
+                        )
                         FileThumbnail(
                             fileName = row.name,
                             mime = row.mime,
                             localPath = row.path,
                             thumbKey = row.thumbKey,
                             thumbPath = row.thumbPath,
-                            size = 52.dp
+                            size = 58.dp
                         )
-                        Column(Modifier.weight(1f)) {
-                            Text(row.name, color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(row.sub, color = ArcColors.TextMuted, fontSize = 13.5.sp)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                row.name,
+                                color = ArcColors.TextPrimary,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .background(dirColor.copy(alpha = 0.16f))
+                                        .border(1.dp, dirColor.copy(alpha = 0.45f), RoundedCornerShape(99.dp))
+                                        .padding(horizontal = 10.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        if (isSent) "SENT" else "RECEIVED",
+                                        color = dirColor,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
+                                Text(
+                                    NetUtils.formatBytes(row.size),
+                                    color = ArcColors.TextPrimary.copy(alpha = 0.85f),
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text("•", color = ArcColors.TextMuted, fontSize = 13.5.sp)
+                                Text(
+                                    "${if (isSent) "To" else "From"} ${row.peerName}",
+                                    color = ArcColors.TextMuted,
+                                    fontSize = 13.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                         if (row.path.isNotBlank()) {
                             TvActionButton("Open", ArcIcons.Play) { onOpen(row.path, row.mime) }

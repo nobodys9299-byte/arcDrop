@@ -350,8 +350,6 @@ html, body {
 [data-theme="light"] .dir-badge.clip-sent { background: rgba(2, 132, 199, 0.14); color: #0369A1; }
 [data-theme="light"] .dir-badge.clip-recv { background: rgba(5, 150, 105, 0.14); color: #047857; }
 .modal-backdrop:not(.hidden) .modal-card { animation: modalPop 0.22s cubic-bezier(0.2, 0.85, 0.25, 1); }
-.peer-card { animation: viewSlideIn 0.26s ease; }
-.transfer-row { animation: viewSlideIn 0.22s ease; }
 .drop-ring { animation: softGlow 3.2s ease-in-out infinite; }
 
 .view-header {

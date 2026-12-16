@@ -3,8 +3,10 @@ package com.arcdrop.core.data
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.arcdrop.core.ui.ThumbCache
@@ -68,6 +70,11 @@ class ArcDropController(
     private var appInForeground: Boolean = true
     @Volatile
     private var keepAliveUntilMs: Long = System.currentTimeMillis() + ArcDropTransferService.KEEP_ALIVE_MS
+    @Volatile
+    private var lastTransferPublishMs: Long = 0L
+    private var bgWakeLock: PowerManager.WakeLock? = null
+    private var bgWifiLock: WifiManager.WifiLock? = null
+    private val knownHostsMap = ConcurrentHashMap<String, Pair<String, Int>>()
 
     private val queueChannel = Channel<QueuedJob>(Channel.UNLIMITED)
     private val sharedUrisById = ConcurrentHashMap<String, Uri>()
@@ -142,6 +149,7 @@ class ArcDropController(
             fingerprint = fingerprint,
             accepting = prefs.getBoolean("accepting", true),
             autoAccept = prefs.getBoolean("auto_accept", deviceType == DeviceType.TV),
+            autoAcceptTrusted = prefs.getBoolean("auto_accept_trusted", true),
             themeMode = AppThemeMode.fromWire(prefs.getString("theme_mode", "dark")),
             downloadDir = displayDownloadLocation(),
             inbox = loadList("inbox_json"),
@@ -156,10 +164,16 @@ class ArcDropController(
         override fun currentPin(): String = _state.value.pin
         override fun isAutoAccept(): Boolean = _state.value.autoAccept
         override fun isAccepting(): Boolean = _state.value.accepting
-        override fun isAuthorized(fromId: String?, pin: String?, token: String?): Boolean {
+        override fun isAuthorized(fromId: String?, pin: String?, token: String?, fromFingerprint: String?): Boolean {
             if (!pin.isNullOrBlank() && NetUtils.safeEqual(pin, _state.value.pin)) return true
-            val trusted = fromId?.let { trustedMap[it] }
-            if (trusted != null && !token.isNullOrBlank() && NetUtils.safeEqual(token, trusted.token)) return true
+            val trusted = fromId?.let { trustedMap[it] } ?: return false
+            if (!token.isNullOrBlank() && NetUtils.safeEqual(token, trusted.token)) return true
+            if (_state.value.autoAcceptTrusted) {
+                if (fromFingerprint.isNullOrBlank() || trusted.fingerprint.isBlank() ||
+                    NetUtils.safeEqual(fromFingerprint, trusted.fingerprint)) {
+                    return true
+                }
+            }
             return false
         }
 
@@ -180,6 +194,39 @@ class ArcDropController(
             toast("Paired with $name")
         }
 
+        override fun onFileSentViaDownload(item: InboxItem, remoteHost: String, receiverName: String?, receiverType: String?) {
+            val matchedPeer = peersMap.values.firstOrNull { it.host == remoteHost }
+            val resolvedName = receiverName?.takeIf { it.isNotBlank() } ?: matchedPeer?.name ?: remoteHost.ifBlank { "Nearby Device" }
+            val resolvedType = receiverType?.takeIf { it.isNotBlank() } ?: matchedPeer?.type?.wire ?: DeviceType.MOBILE.wire
+            val histId = UUID.randomUUID().toString()
+            val cachedThumb = ThumbCache.cacheThumbnail(
+                context = appContext,
+                key = histId,
+                fileName = item.name,
+                mime = item.mime,
+                path = item.path
+            )
+            val entry = HistoryEntry(
+                id = histId,
+                direction = "send",
+                fileName = item.name,
+                size = item.size,
+                peerName = resolvedName,
+                peerType = resolvedType,
+                path = item.path,
+                mime = item.mime,
+                thumbPath = cachedThumb,
+                sha256 = item.sha256,
+                status = "completed",
+                timestamp = System.currentTimeMillis()
+            )
+            _state.update { s ->
+                val newHistory = (listOf(entry) + s.history).take(120)
+                saveList("history_json", newHistory)
+                s.copy(history = newHistory)
+            }
+        }
+
         override fun downloadDir(): File = downloadFolder
 
         override fun openUploadDestination(rawName: String, mime: String): ArcDropServer.UploadDestination {
@@ -187,8 +234,12 @@ class ArcDropController(
             val tree = customTreeUri
             if (tree != null) {
                 val created = runCatching {
-                    val docId = DocumentsContract.getTreeDocumentId(tree)
-                    val parentDoc = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
+                    val parentDoc = if (DocumentsContract.isDocumentUri(appContext, tree)) {
+                        tree
+                    } else {
+                        val docId = DocumentsContract.getTreeDocumentId(tree)
+                        DocumentsContract.buildDocumentUriUsingTree(tree, docId)
+                    }
                     DocumentsContract.createDocument(appContext.contentResolver, parentDoc, mime, safe)
                 }.getOrNull()
                 if (created != null) {
@@ -378,6 +429,8 @@ class ArcDropController(
         selfProvider = { buildSelfInfo() },
         isTrusted = { trustedMap.containsKey(it) },
         onPeerSeen = { peer ->
+            knownHostsMap[peer.id] = peer.host to peer.port
+            saveKnownHosts()
             peersMap[peer.id] = peer.copy(trusted = trustedMap.containsKey(peer.id))
             publishPeers()
         },
@@ -391,45 +444,104 @@ class ArcDropController(
 
     init {
         loadList<TrustedDevice>("trusted_json").forEach { trustedMap[it.id] = it }
+        loadKnownHosts()
         _state.update { it.copy(trustedDevices = trustedMap.values.toList()) }
         startQueueWorker()
         startKeepAliveWatcher()
     }
 
+    private fun loadKnownHosts() {
+        val raw = prefs.getString("known_hosts_json", null) ?: return
+        runCatching {
+            val type = TypeToken.getParameterized(Map::class.java, String::class.java, String::class.java).type
+            val map = gson.fromJson<Map<String, String>>(raw, type) ?: return
+            map.forEach { (id, hp) ->
+                val parts = hp.split(":")
+                val port = parts.getOrNull(1)?.toIntOrNull() ?: NetUtils.DEFAULT_HTTP_PORT
+                if (parts[0].isNotBlank()) knownHostsMap[id] = parts[0] to port
+            }
+        }
+    }
+
+    private fun saveKnownHosts() {
+        runCatching {
+            val map = knownHostsMap.entries.take(20).associate { it.key to "${it.value.first}:${it.value.second}" }
+            prefs.edit().putString("known_hosts_json", gson.toJson(map)).apply()
+        }
+    }
+
     fun setAppInForeground(foreground: Boolean) {
         appInForeground = foreground
         keepAliveUntilMs = System.currentTimeMillis() + ArcDropTransferService.KEEP_ALIVE_MS
-        syncBackgroundService(force = true)
+        if (foreground) {
+            discovery.triggerDiscover()
+        }
+        syncBackgroundKeepAlive()
     }
 
     private fun startKeepAliveWatcher() {
         scope.launch {
             while (true) {
                 delay(15_000L)
-                syncBackgroundService(force = false)
+                syncBackgroundKeepAlive()
             }
         }
     }
 
-    private fun syncBackgroundService(force: Boolean) {
+    private fun acquireSilentLocks() {
+        runCatching {
+            if (bgWakeLock == null) {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                bgWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "arcdrop:bg_keepalive").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            bgWakeLock?.acquire(7 * 60 * 1000L)
+        }
+        runCatching {
+            if (bgWifiLock == null) {
+                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                bgWifiLock = wm.createWifiLock(mode, "arcdrop:bg_wifi").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (bgWifiLock?.isHeld == false) bgWifiLock?.acquire()
+        }
+    }
+
+    private fun releaseSilentLocks() {
+        runCatching { if (bgWakeLock?.isHeld == true) bgWakeLock?.release() }
+        runCatching { if (bgWifiLock?.isHeld == true) bgWifiLock?.release() }
+    }
+
+    private fun syncBackgroundKeepAlive() {
         val list = _state.value.transfers
         val activeItems = list.filter { it.status == "active" }
         val queuedCount = list.count { it.status == "queued" }
+        val isTransferring = activeItems.isNotEmpty() || queuedCount > 0
         val now = System.currentTimeMillis()
-        if (activeItems.isNotEmpty() || queuedCount > 0 || appInForeground) {
+        if (isTransferring || appInForeground) {
             keepAliveUntilMs = now + ArcDropTransferService.KEEP_ALIVE_MS
         }
-        val remainingSec = ((keepAliveUntilMs - now) / 1000L).coerceAtLeast(0L).toInt()
-        val keepAlive = appInForeground || remainingSec > 0
-        ArcDropTransferService.sync(
+        // Only show the visible foreground notification while transferring/queued!
+        ArcDropTransferService.syncTransfers(
             context = appContext,
             active = activeItems.firstOrNull(),
             queuedCount = queuedCount,
-            activeCount = activeItems.size,
-            keepAliveActive = keepAlive,
-            remainingBgSec = if (appInForeground) 0 else remainingSec,
-            force = force
+            activeCount = activeItems.size
         )
+        // Silently hold CPU + Wi-Fi lock for 6+ minutes after locking/backgrounding (no permanent idle notification!)
+        if (!isTransferring && (appInForeground || now < keepAliveUntilMs)) {
+            acquireSilentLocks()
+        } else if (!isTransferring && now >= keepAliveUntilMs) {
+            releaseSilentLocks()
+        }
     }
 
     private fun startQueueWorker() {
@@ -476,6 +588,18 @@ class ArcDropController(
             }
             val session = batch.session ?: run {
                 val created = client.openSendSession(peer, buildSelfInfo(), batch.files, batch.token)
+                created.pairedToken?.takeIf { it.isNotBlank() }?.let { tok ->
+                    saveTrusted(
+                        TrustedDevice(
+                            id = peer.id,
+                            name = peer.name,
+                            type = peer.type.wire,
+                            platform = peer.platform,
+                            fingerprint = peer.fingerprint.ifEmpty { NetUtils.fingerprintOf(peer.id) },
+                            token = tok
+                        )
+                    )
+                }
                 batch.session = created
                 created
             }
@@ -485,7 +609,7 @@ class ArcDropController(
             }
             val res = client.uploadSingleFile(peer, session, file, job.transferId) { prog ->
                 transfersMap[prog.id] = prog
-                publishTransfers()
+                publishTransfers(force = prog.status != "active")
             }
             if (res.ok) batch.okCount.incrementAndGet()
             val status = if (res.ok) "completed" else if (res.cancelled) "cancelled" else "failed"
@@ -576,11 +700,12 @@ class ArcDropController(
                 downloadDir = downloadFolder,
                 customTreeUri = customTreeUri,
                 token = job.token,
+                self = buildSelfInfo(),
                 onTransferRegistered = { tid -> pullRetryMap[tid] = job.peer to job.item },
                 transferId = job.transferId
             ) { prog ->
                 transfersMap[prog.id] = prog
-                publishTransfers()
+                publishTransfers(force = prog.status != "active")
             }
             val cachedThumb = ThumbCache.cacheThumbnail(
                 context = appContext,
@@ -631,14 +756,16 @@ class ArcDropController(
                 )
             }
             discovery.start()
+            var tick = 0
             while (started) {
-                delay(2500)
+                delay(3000)
+                tick++
                 val now = System.currentTimeMillis()
                 var changed = false
                 val it = peersMap.entries.iterator()
                 while (it.hasNext()) {
                     val p = it.next().value
-                    if (!p.manual && now - p.lastSeen > 12_000L) {
+                    if (!p.manual && now - p.lastSeen > 35_000L) {
                         it.remove()
                         changed = true
                     }
@@ -647,6 +774,25 @@ class ArcDropController(
                 val curIp = NetUtils.getPrimaryIp()
                 if (curIp != _state.value.host) {
                     refreshSelfNetwork(curIp)
+                    discovery.triggerDiscover()
+                }
+                // Direct unicast HTTP ping every ~6s keeps devices paired even if router/hotspot drops UDP multicast
+                if (tick % 2 == 0) {
+                    knownHostsMap.values.take(6).forEach { (host, port) ->
+                        scope.launch {
+                            runCatching {
+                                val probed = client.probeHost(host, port)
+                                if (probed.id != deviceId) {
+                                    peersMap[probed.id] = probed.copy(
+                                        trusted = trustedMap.containsKey(probed.id),
+                                        manual = false,
+                                        lastSeen = System.currentTimeMillis()
+                                    )
+                                    publishPeers()
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -713,6 +859,11 @@ class ArcDropController(
         _state.update { it.copy(autoAccept = autoAccept) }
     }
 
+    fun setAutoAcceptTrusted(autoAcceptTrusted: Boolean) {
+        prefs.edit().putBoolean("auto_accept_trusted", autoAcceptTrusted).apply()
+        _state.update { it.copy(autoAcceptTrusted = autoAcceptTrusted) }
+    }
+
     fun setThemeMode(mode: AppThemeMode) {
         prefs.edit().putString("theme_mode", mode.wire).apply()
         _state.update { it.copy(themeMode = mode) }
@@ -746,14 +897,10 @@ class ArcDropController(
             DocumentsContract.getTreeDocumentId(treeUri).replace(':', '/')
         }.getOrDefault(treeUri.lastPathSegment ?: "Selected")
 
-        // Automatically reuse or create an "ArcDrop" subfolder inside the chosen folder
-        val arcDropFolderUri = findOrCreateArcDropChild(treeUri)
-        val effectiveUri = arcDropFolderUri ?: treeUri
-        val finalLabel = if (baseLabel.endsWith("/ArcDrop", ignoreCase = true) || baseLabel.equals("ArcDrop", ignoreCase = true)) {
-            baseLabel
-        } else {
-            "${baseLabel.trimEnd('/')}/ArcDrop"
-        }
+        // Automatically reuse or create an "ArcDrop" subfolder inside the chosen folder (without nesting ArcDrop/ArcDrop)
+        val alreadyArcDrop = baseLabel.endsWith("/ArcDrop", ignoreCase = true) || baseLabel.equals("ArcDrop", ignoreCase = true)
+        val effectiveUri = if (alreadyArcDrop) treeUri else (findOrCreateArcDropChild(treeUri) ?: treeUri)
+        val finalLabel = if (alreadyArcDrop) baseLabel else "${baseLabel.trimEnd('/')}/ArcDrop"
 
         customTreeUri = effectiveUri
         prefs.edit()
@@ -1181,11 +1328,14 @@ class ArcDropController(
 
     fun respondToPending(accept: Boolean, trustSender: Boolean) {
         val current = pendingQueue.poll() ?: return
-        server.respondToSession(current.sessionId, accept)
+        val newToken = if (accept && trustSender) {
+            trustedMap[current.fromId]?.token ?: NetUtils.generateToken()
+        } else null
+        server.respondToSession(current.sessionId, accept, newToken)
         if (accept) {
             enqueueIncomingPreview(current)
         }
-        if (accept && trustSender) {
+        if (accept && trustSender && newToken != null) {
             saveTrusted(
                 TrustedDevice(
                     id = current.fromId,
@@ -1193,7 +1343,7 @@ class ArcDropController(
                     type = current.fromType.wire,
                     platform = current.fromPlatform,
                     fingerprint = current.fromFingerprint.ifEmpty { NetUtils.fingerprintOf(current.fromId) },
-                    token = NetUtils.generateToken()
+                    token = newToken
                 )
             )
         }
@@ -1355,7 +1505,10 @@ class ArcDropController(
         _state.update { it.copy(peers = list) }
     }
 
-    private fun publishTransfers() {
+    private fun publishTransfers(force: Boolean = true) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastTransferPublishMs < 200L) return
+        lastTransferPublishMs = now
         val list = transfersMap.values.sortedWith(
             compareBy<TransferProgress> {
                 when (it.status) {
@@ -1369,7 +1522,7 @@ class ArcDropController(
             }
         )
         _state.update { it.copy(transfers = list) }
-        syncBackgroundService(force = false)
+        syncBackgroundKeepAlive()
     }
 
     private fun toast(message: String, isError: Boolean = false) {

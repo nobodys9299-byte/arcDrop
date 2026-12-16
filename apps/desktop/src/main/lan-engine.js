@@ -24,8 +24,8 @@ const PROTO = 'arcdrop/1';
 const MULTICAST_GROUP = '239.255.42.99';
 const DISCOVERY_PORT = 45821;
 const DEFAULT_HTTP_PORT = 45820;
-const ANNOUNCE_INTERVAL_MS = 3000;
-const PEER_TIMEOUT_MS = 12000;
+const ANNOUNCE_INTERVAL_MS = 2200;
+const PEER_TIMEOUT_MS = 35000;
 const MAX_FILE_SIZE = 20 * 1024 * 1024 * 1024; // 20 GB
 const MAX_JSON_BODY = 2 * 1024 * 1024; // 2 MB
 
@@ -51,7 +51,7 @@ class ArcDropEngine extends EventEmitter {
 
     this.httpPort = this.preferredPort;
     this.httpServer = null;
-    this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+    this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 6 });
     this.udpSocket = null;
     this.announceTimer = null;
     this.pruneTimer = null;
@@ -59,6 +59,7 @@ class ArcDropEngine extends EventEmitter {
     this.peers = new Map(); // id -> peer object
     this.sessions = new Map(); // sessionId -> incoming session
     this.transfers = new Map(); // transferId -> active/recent transfer item
+    this._lastTransferEmitMs = 0;
     this.transferSeq = 0;
     this.transferSeqMap = new Map();
     this.cancelledQueued = new Set();
@@ -440,6 +441,7 @@ class ArcDropEngine extends EventEmitter {
       this.udpSocket = socket;
       this._broadcastPacket('discover');
       this._broadcastPacket('announce');
+      setTimeout(() => this._broadcastPacket('discover'), 300);
       this.announceTimer = setInterval(() => this._broadcastPacket('announce'), ANNOUNCE_INTERVAL_MS);
     });
   }
@@ -474,6 +476,7 @@ class ArcDropEngine extends EventEmitter {
   triggerDiscovery() {
     this._broadcastPacket('discover');
     this._broadcastPacket('announce');
+    setTimeout(() => this._broadcastPacket('discover'), 300);
   }
 
   _handleUdpMessage(msg, rinfo) {
@@ -801,7 +804,7 @@ class ArcDropEngine extends EventEmitter {
       });
 
       await new Promise((resolve, reject) => {
-        const out = fs.createWriteStream(partPath, { highWaterMark: 1024 * 1024 });
+        const out = fs.createWriteStream(partPath, { highWaterMark: 4 * 1024 * 1024 });
         let failed = false;
 
         const fail = (err) => {
@@ -826,7 +829,7 @@ class ArcDropEngine extends EventEmitter {
           }
           hash.update(chunk);
           const now = Date.now();
-          if (now - lastProgressEmit >= 100) {
+          if (now - lastProgressEmit >= 220) {
             const elapsed = Math.max(0.05, (now - startedAt) / 1000);
             const speedBps = Math.round(receivedBytes / elapsed);
             transfer.transferredBytes = receivedBytes;
@@ -973,7 +976,28 @@ class ArcDropEngine extends EventEmitter {
         'Content-Length': stat.size,
         'Content-Disposition': `attachment; filename="${sanitizeFilename(item.name)}"`
       });
-      fs.createReadStream(item.path, { highWaterMark: 1024 * 1024 }).pipe(res);
+      const rs = fs.createReadStream(item.path, { highWaterMark: 4 * 1024 * 1024 });
+      rs.on('end', () => {
+        const fromName = req.headers['x-arcdrop-from-name'] ? decodeURIComponent(String(req.headers['x-arcdrop-from-name'])) : 'Nearby Device';
+        const fromType = req.headers['x-arcdrop-from-type'] ? String(req.headers['x-arcdrop-from-type']) : 'mobile';
+        this.state.history.unshift({
+          id: crypto.randomUUID(),
+          direction: 'send',
+          fileName: item.name,
+          size: stat.size,
+          mime: item.mime || guessMime(item.name),
+          peerName: fromName,
+          peerType: fromType,
+          path: item.path,
+          sha256: item.sha256 || '',
+          status: 'completed',
+          timestamp: Date.now()
+        });
+        this.state.history = this.state.history.slice(0, 120);
+        this._saveState();
+        this._emitState();
+      });
+      rs.pipe(res);
       return;
     }
 
@@ -1234,7 +1258,11 @@ class ArcDropEngine extends EventEmitter {
         path: `/api/v1/download/${encodeURIComponent(item.id)}${qs}`,
         method: 'GET',
         agent: this.httpAgent,
-        headers: token ? { 'X-ArcDrop-Token': token } : {}
+        headers: {
+          ...(token ? { 'X-ArcDrop-Token': token } : {}),
+          'X-ArcDrop-From-Name': encodeURIComponent(this.state.name),
+          'X-ArcDrop-From-Type': this.deviceType
+        }
       }, (res) => {
         if (res.statusCode !== 200) {
           res.resume();
@@ -1251,7 +1279,7 @@ class ArcDropEngine extends EventEmitter {
           transfer.totalBytes = declaredSize;
         }
         const hash = crypto.createHash('sha256');
-        const out = fs.createWriteStream(partPath, { highWaterMark: 1024 * 1024 });
+        const out = fs.createWriteStream(partPath, { highWaterMark: 4 * 1024 * 1024 });
         let failed = false;
         const fail = (err) => {
           if (failed) return;
@@ -1271,7 +1299,7 @@ class ArcDropEngine extends EventEmitter {
           receivedBytes += chunk.length;
           hash.update(chunk);
           const now = Date.now();
-          if (now - lastEmit >= 100) {
+          if (now - lastEmit >= 220) {
             const elapsed = Math.max(0.05, (now - startedAt) / 1000);
             const speedBps = Math.round(receivedBytes / elapsed);
             transfer.transferredBytes = receivedBytes;
@@ -1514,15 +1542,30 @@ class ArcDropEngine extends EventEmitter {
         }, 10000);
         let status = initRes.data?.status;
         let uploadToken = initRes.data?.uploadToken;
+        let pairedToken = initRes.data?.pairedToken || null;
         const deadline = Date.now() + 65000;
         while (status === 'pending' && Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 400));
           const poll = await this._httpRequestJson(peer.host, peer.port, 'GET', `/api/v1/session/${encodeURIComponent(sessionId)}`, undefined, 5000);
           status = poll.data?.status;
           uploadToken = poll.data?.uploadToken || uploadToken;
+          pairedToken = poll.data?.pairedToken || pairedToken;
         }
         if (status !== 'accepted' || !uploadToken) {
           throw new Error(initRes.data?.reason || (status === 'pending' ? 'Request timed out' : 'Transfer declined'));
+        }
+        if (pairedToken) {
+          this.state.trustedDevices[peer.id] = {
+            id: peer.id,
+            name: peer.name,
+            type: peer.type,
+            platform: peer.platform,
+            fingerprint: peer.fingerprint || fingerprintOf(peer.id),
+            token: pairedToken,
+            pairedAt: Date.now()
+          };
+          peer.trusted = true;
+          this._saveState();
         }
         batch.uploadToken = uploadToken;
       }
@@ -1693,7 +1736,7 @@ class ArcDropEngine extends EventEmitter {
         });
       });
 
-      const stream = fs.createReadStream(file.fullPath, { highWaterMark: 1024 * 1024 });
+      const stream = fs.createReadStream(file.fullPath, { highWaterMark: 4 * 1024 * 1024 });
       this.activeControls.set(transfer.id, {
         abort: () => {
           cancelled = true;

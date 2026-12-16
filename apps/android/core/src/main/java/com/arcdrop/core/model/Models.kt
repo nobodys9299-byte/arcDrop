@@ -80,6 +80,7 @@ data class IncomingSession(
     @Volatile var status: String = "pending", // pending, accepted, rejected, completed
     @Volatile var reason: String? = null,
     val uploadToken: String,
+    @Volatile var pairedToken: String? = null,
     @Volatile var receivedCount: Int = 0,
     val createdAt: Long = System.currentTimeMillis()
 )
@@ -175,6 +176,7 @@ data class ArcDropState(
     val pairUri: String = "",
     val accepting: Boolean = true,
     val autoAccept: Boolean = false,
+    val autoAcceptTrusted: Boolean = true,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val downloadDir: String = "",
     val serverReady: Boolean = false,

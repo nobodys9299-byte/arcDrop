@@ -302,6 +302,7 @@ private fun ArcDropMobileApp(
             topBar = {
                 MobileTopBar(
                     state = state,
+                    showRefresh = tab == 0 && !scannerOpen,
                     onRefresh = { controller.triggerDiscovery() }
                 )
             },
@@ -813,7 +814,14 @@ private fun ArcDropMobileApp(
 }
 
 @Composable
-private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit) {
+private fun MobileTopBar(state: ArcDropState, showRefresh: Boolean, onRefresh: () -> Unit) {
+    val pulseTx = rememberInfiniteTransition(label = "topDot")
+    val dotAlpha by pulseTx.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(950, easing = LinearEasing), RepeatMode.Reverse),
+        label = "topDotAlpha"
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -823,27 +831,37 @@ private fun MobileTopBar(state: ArcDropState, onRefresh: () -> Unit) {
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-            ArcDropLogoMark(size = 34.dp)
+            ArcDropLogoMark(size = 36.dp)
             Column {
                 Text("ArcDrop", color = ArcColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    if (state.serverReady) "${state.host}:${state.port} • PIN ${state.pin}" else "Starting LAN…",
-                    color = ArcColors.TextMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background((if (state.serverReady) ArcColors.Success else ArcColors.Cyan).copy(alpha = dotAlpha))
+                    )
+                    Text(
+                        if (state.serverReady) "${state.host}:${state.port} • PIN ${state.pin}" else "Starting LAN…",
+                        color = ArcColors.TextMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
-        IconButton(
-            onClick = onRefresh,
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(ArcColors.Surface)
-                .border(1.dp, ArcColors.Border, CircleShape)
-        ) {
-            Icon(ArcIcons.Refresh, contentDescription = "Scan Wi-Fi", tint = ArcColors.Cyan)
+        if (showRefresh) {
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(ArcColors.Surface)
+                    .border(1.dp, ArcColors.Border, CircleShape)
+            ) {
+                Icon(ArcIcons.Refresh, contentDescription = "Scan Wi-Fi", tint = ArcColors.Cyan)
+            }
         }
     }
 }
@@ -1706,6 +1724,13 @@ private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
+                        Text("Auto-accept trusted devices", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Text("Skip confirmation from paired & remembered devices.", color = ArcColors.TextMuted, fontSize = 12.sp)
+                    }
+                    Switch(checked = state.autoAcceptTrusted, onCheckedChange = { controller.setAutoAcceptTrusted(it) })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
                         Text("Auto-accept everyone", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
                         Text("Skip confirmation prompt on trusted Wi-Fi.", color = ArcColors.TextMuted, fontSize = 12.sp)
                     }
@@ -1714,6 +1739,75 @@ private fun SettingsTab(state: ArcDropState, controller: ArcDropController) {
                 Column {
                     Text("Pairing PIN: ${state.pin}", color = ArcColors.Cyan, fontWeight = FontWeight.Bold)
                     Text("Fingerprint: ${state.fingerprint}", color = ArcColors.TextMuted, fontSize = 11.5.sp)
+                }
+            }
+        }
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(ArcColors.Surface)
+                    .border(1.dp, ArcColors.Border, RoundedCornerShape(20.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Trusted Devices", color = ArcColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    if (state.trustedDevices.isNotEmpty()) {
+                        Text(
+                            "${state.trustedDevices.size} paired",
+                            color = ArcColors.Cyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (state.trustedDevices.isEmpty()) {
+                    Text(
+                        "No trusted devices yet. Scan a QR code or check \"Remember this device\" when accepting files.",
+                        color = ArcColors.TextMuted,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    state.trustedDevices.forEach { dev ->
+                        val icon = when (DeviceType.fromWire(dev.type)) {
+                            DeviceType.TV -> ArcIcons.Tv
+                            DeviceType.DESKTOP -> ArcIcons.Desktop
+                            DeviceType.MOBILE -> ArcIcons.Phone
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ArcColors.SurfaceElevated)
+                                .border(1.dp, ArcColors.Border, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ArcColors.Indigo.copy(alpha = 0.2f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(icon, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(18.dp))
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(dev.name, color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${dev.type.uppercase()} • ${dev.fingerprint}", color = ArcColors.TextMuted, fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { controller.removeTrusted(dev.id) }) {
+                                Text("Remove", color = ArcColors.Danger, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                 }
             }
         }

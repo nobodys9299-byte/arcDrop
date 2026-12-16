@@ -1,7 +1,7 @@
 package com.arcdrop.core.ui
 
 import android.graphics.Bitmap
-import androidx.compose.foundation.Canvas
+import android.graphics.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +27,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.arcdrop.core.model.AppThemeMode
@@ -182,37 +184,49 @@ fun ArcDropTheme(
 
 @Composable
 fun ArcDropLogoMark(modifier: Modifier = Modifier, size: Dp = 44.dp) {
-    val c1 = ArcColors.Cyan
-    val c2 = ArcColors.Indigo
-    val c3 = ArcColors.Violet
-    Canvas(modifier = modifier.size(size)) {
-        val w = this.size.width
-        val h = this.size.height
-        val brush = Brush.linearGradient(
-            colors = listOf(c1, c2, c3),
-            start = Offset(w * 0.12f, h * 0.5f),
-            end = Offset(w * 0.88f, h * 0.5f)
+    val context = LocalContext.current
+    val appIconBitmap = remember(context) {
+        runCatching {
+            val drawable = context.packageManager.getApplicationIcon(context.packageName)
+            val px = 192
+            val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, px, px)
+            drawable.draw(canvas)
+            bmp.asImageBitmap()
+        }.getOrNull()
+    }
+    if (appIconBitmap != null) {
+        Image(
+            bitmap = appIconBitmap,
+            contentDescription = "ArcDrop",
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(RoundedCornerShape(size * 0.24f))
         )
-        drawArc(
-            brush = brush,
-            startAngle = 180f,
-            sweepAngle = 180f,
-            useCenter = false,
-            topLeft = Offset(w * 0.18f, h * 0.18f),
-            size = Size(w * 0.64f, h * 0.64f),
-            style = Stroke(width = w * 0.095f, cap = StrokeCap.Round)
-        )
-        drawCircle(color = c1, radius = w * 0.085f, center = Offset(w * 0.18f, h * 0.50f))
-        drawCircle(color = c3, radius = w * 0.085f, center = Offset(w * 0.82f, h * 0.50f))
-        val drop = Path().apply {
-            moveTo(w * 0.50f, h * 0.49f)
-            cubicTo(w * 0.62f, h * 0.49f, w * 0.68f, h * 0.58f, w * 0.68f, h * 0.67f)
-            cubicTo(w * 0.68f, h * 0.77f, w * 0.57f, h * 0.86f, w * 0.50f, h * 0.91f)
-            cubicTo(w * 0.43f, h * 0.86f, w * 0.32f, h * 0.77f, w * 0.32f, h * 0.67f)
-            cubicTo(w * 0.32f, h * 0.58f, w * 0.38f, h * 0.49f, w * 0.50f, h * 0.49f)
-            close()
+    } else {
+        val c1 = ArcColors.Cyan
+        val c2 = ArcColors.Indigo
+        val c3 = ArcColors.Violet
+        Canvas(modifier = modifier.size(size)) {
+            val w = this.size.width
+            val h = this.size.height
+            val brush = Brush.linearGradient(
+                colors = listOf(c1, c2, c3),
+                start = Offset(w * 0.12f, h * 0.5f),
+                end = Offset(w * 0.88f, h * 0.5f)
+            )
+            drawArc(
+                brush = brush,
+                startAngle = 180f,
+                sweepAngle = 180f,
+                useCenter = false,
+                topLeft = Offset(w * 0.18f, h * 0.18f),
+                size = Size(w * 0.64f, h * 0.64f),
+                style = Stroke(width = w * 0.095f, cap = StrokeCap.Round)
+            )
         }
-        drawPath(path = drop, brush = brush)
     }
 }
 

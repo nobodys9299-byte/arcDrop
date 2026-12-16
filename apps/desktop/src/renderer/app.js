@@ -76,6 +76,11 @@ let receiveFilter = 'All';
 let activeTextPeerId = null;
 let showAllTransfers = false;
 let historyFilter = 'all';
+let lastPeersSig = '';
+let lastTransfersStructSig = '';
+let lastTransfersHeaderSig = '';
+let lastClipSig = '';
+let lastHistorySig = '';
 const historyThumbCache = new Map();
 const historyThumbPending = new Set();
 
@@ -280,252 +285,301 @@ function render(snapshot) {
   $('setDownloadDir').value = self.downloadDir || '';
   $('settingsPin').textContent = self.pin;
 
-  // Nearby Peers
+  // Nearby Peers (only rebuild DOM when peers or staged count actually change — zero flicker!)
   const grid = $('peersGrid');
-  if (peers.length === 0) {
-    grid.innerHTML = `
-      <div class="empty-state">
-        <h4>Looking for nearby ArcDrop devices…</h4>
-        <p>Open <strong>ArcDrop Mobile</strong> or <strong>ArcDrop TV</strong> on the same Wi-Fi network, or pair directly using the QR code or IP address.</p>
-        <button class="btn-secondary" id="emptyPairBtn">Show QR / Pair Manually</button>
-      </div>`;
-    const btn = document.getElementById('emptyPairBtn');
-    if (btn) btn.addEventListener('click', openPairModal);
-  } else {
-    grid.innerHTML = peers.map((p) => `
-      <div class="peer-card" data-peer-id="${escapeHtml(p.id)}">
-        <div class="peer-top">
-          <div class="peer-avatar ${escapeHtml(p.type)}">${deviceIconSvg(p.type)}</div>
-          <div style="min-width:0">
-            <div class="peer-name">${escapeHtml(p.name)}</div>
-            <div class="peer-meta">
-              <span>${escapeHtml(p.type.toUpperCase())}</span>
-              ${p.trusted ? '<span class="trust-pill">Trusted</span>' : ''}
+  const peersSig = `${stagedPaths.length}|` + peers.map((p) => `${p.id}:${p.name}:${p.type}:${p.host}:${p.port}:${p.trusted}`).join(',');
+  if (peersSig !== lastPeersSig) {
+    lastPeersSig = peersSig;
+    if (peers.length === 0) {
+      grid.innerHTML = `
+        <div class="empty-state">
+          <h4>Looking for nearby ArcDrop devices…</h4>
+          <p>Open <strong>ArcDrop Mobile</strong> or <strong>ArcDrop TV</strong> on the same Wi-Fi network, or pair directly using the QR code or IP address.</p>
+          <button class="btn-secondary" id="emptyPairBtn">Show QR / Pair Manually</button>
+        </div>`;
+      const btn = document.getElementById('emptyPairBtn');
+      if (btn) btn.addEventListener('click', openPairModal);
+    } else {
+      grid.innerHTML = peers.map((p) => `
+        <div class="peer-card" data-peer-id="${escapeHtml(p.id)}">
+          <div class="peer-top">
+            <div class="peer-avatar ${escapeHtml(p.type)}">${deviceIconSvg(p.type)}</div>
+            <div style="min-width:0">
+              <div class="peer-name">${escapeHtml(p.name)}</div>
+              <div class="peer-meta">
+                <span>${escapeHtml(p.type.toUpperCase())}</span>
+                ${p.trusted ? '<span class="trust-pill">Trusted</span>' : ''}
+              </div>
             </div>
           </div>
+          <div class="peer-meta" style="font-size:11.5px">${escapeHtml(p.host)}:${p.port} • ${escapeHtml(p.fingerprint || '')}</div>
+          <div class="peer-actions" style="flex-wrap:wrap">
+            <button class="btn-primary" data-send-peer="${escapeHtml(p.id)}">${stagedPaths.length ? `Send ${stagedPaths.length} item${stagedPaths.length === 1 ? '' : 's'}` : 'Send Files'}</button>
+            <button class="btn-ghost" data-text-peer="${escapeHtml(p.id)}">Text</button>
+            ${p.type === 'tv' ? `<button class="btn-secondary" data-receive-peer="${escapeHtml(p.id)}">Receive</button>` : ''}
+          </div>
         </div>
-        <div class="peer-meta" style="font-size:11.5px">${escapeHtml(p.host)}:${p.port} • ${escapeHtml(p.fingerprint || '')}</div>
-        <div class="peer-actions" style="flex-wrap:wrap">
-          <button class="btn-primary" data-send-peer="${escapeHtml(p.id)}">${stagedPaths.length ? `Send ${stagedPaths.length} item${stagedPaths.length === 1 ? '' : 's'}` : 'Send Files'}</button>
-          <button class="btn-ghost" data-text-peer="${escapeHtml(p.id)}">Text</button>
-          ${p.type === 'tv' ? `<button class="btn-secondary" data-receive-peer="${escapeHtml(p.id)}">Receive</button>` : ''}
-        </div>
-      </div>
-    `).join('');
+      `).join('');
 
-    grid.querySelectorAll('[data-send-peer]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const peerId = btn.getAttribute('data-send-peer');
-        let files = stagedPaths;
-        if (files.length === 0) {
-          files = await api.pickFiles();
-        }
-        if (!files || files.length === 0) return;
-        try {
-          await api.sendFiles({ peerId, filePaths: files });
-          setStaged([]);
-        } catch (err) {
-          showToast(cleanError(err.message), 'error');
-        }
+      grid.querySelectorAll('[data-send-peer]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const peerId = btn.getAttribute('data-send-peer');
+          let files = stagedPaths;
+          if (files.length === 0) {
+            files = await api.pickFiles();
+          }
+          if (!files || files.length === 0) return;
+          try {
+            await api.sendFiles({ peerId, filePaths: files });
+            setStaged([]);
+          } catch (err) {
+            showToast(cleanError(err.message), 'error');
+          }
+        });
       });
-    });
 
-    grid.querySelectorAll('[data-text-peer]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const peerId = btn.getAttribute('data-text-peer');
-        const peer = peers.find((p) => p.id === peerId);
-        if (!peer) return;
-        activeTextPeerId = peer.id;
-        $('textModalTitle').textContent = `Send Text to ${peer.name}`;
-        $('quickTextInput').value = '';
-        $('textModal').classList.remove('hidden');
-        $('quickTextInput').focus();
+      grid.querySelectorAll('[data-text-peer]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const peerId = btn.getAttribute('data-text-peer');
+          const peer = peers.find((p) => p.id === peerId);
+          if (!peer) return;
+          activeTextPeerId = peer.id;
+          $('textModalTitle').textContent = `Send Text to ${peer.name}`;
+          $('quickTextInput').value = '';
+          $('textModal').classList.remove('hidden');
+          $('quickTextInput').focus();
+        });
       });
-    });
 
-    grid.querySelectorAll('[data-receive-peer]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const peerId = btn.getAttribute('data-receive-peer');
-        const peer = peers.find((p) => p.id === peerId);
-        if (peer) openReceiveModal(peer);
+      grid.querySelectorAll('[data-receive-peer]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const peerId = btn.getAttribute('data-receive-peer');
+          const peer = peers.find((p) => p.id === peerId);
+          if (peer) openReceiveModal(peer);
+        });
       });
-    });
 
-    grid.querySelectorAll('.peer-card').forEach((card) => {
-      card.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        card.classList.add('drag-over');
+      grid.querySelectorAll('.peer-card').forEach((card) => {
+        card.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          card.classList.add('drag-over');
+        });
+        card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
+        card.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          card.classList.remove('drag-over');
+          const peerId = card.getAttribute('data-peer-id');
+          const dropped = Array.from(e.dataTransfer.files || []).map((f) => api.getPathForFile(f)).filter(Boolean);
+          if (dropped.length === 0) return;
+          try {
+            await api.sendFiles({ peerId, filePaths: dropped });
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
       });
-      card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
-      card.addEventListener('drop', async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        card.classList.remove('drag-over');
-        const peerId = card.getAttribute('data-peer-id');
-        const dropped = Array.from(e.dataTransfer.files || []).map((f) => api.getPathForFile(f)).filter(Boolean);
-        if (dropped.length === 0) return;
-        try {
-          await api.sendFiles({ peerId, filePaths: dropped });
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
-    });
+    }
+
+    // Clipboard target dropdown (kept in sync only when peers change)
+    const targetSel = $('clipTarget');
+    const prevTarget = targetSel.value;
+    if (peers.length === 0) {
+      targetSel.innerHTML = `<option value="">No nearby devices</option>`;
+    } else {
+      targetSel.innerHTML = peers.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.type)})</option>`).join('');
+      if (peers.some((p) => p.id === prevTarget)) targetSel.value = prevTarget;
+    }
   }
 
-  // Transfers with live speed pill, ETA, ALL files view, Cancel & Resend
+  // Transfers with in-place DOM updates — zero flicker even during multi-file high-speed transfers!
   const panel = $('transfersPanel');
   if (transfers.length === 0) {
     panel.classList.add('hidden');
+    lastTransfersStructSig = '';
+    lastTransfersHeaderSig = '';
   } else {
     panel.classList.remove('hidden');
     const activeCount = transfers.filter((t) => t.status === 'active').length;
     const queuedCount = transfers.filter((t) => t.status === 'queued').length;
     const failedCount = transfers.filter((t) => (t.status === 'failed' || t.status === 'cancelled') && t.retryAvailable).length;
     const doneCount = transfers.filter((t) => t.status === 'completed').length;
-    $('transfersHeading').textContent = queuedCount > 0
+    const nextHeading = queuedCount > 0
       ? `Transfers & Speed (${transfers.length}) • ${queuedCount} queued`
       : `Transfers & Speed (${transfers.length})`;
-    const headerBtns = [];
-    if (transfers.length > 5) headerBtns.push(`<button class="btn-secondary" id="btnViewAllHeaderTx" style="color:var(--cyan)">${showAllTransfers ? 'Show Less' : `View All (${transfers.length})`}</button>`);
-    if (activeCount > 0 || queuedCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnCancelAllTx" style="color:var(--danger)">Cancel All</button>`);
-    if (failedCount > 0) headerBtns.push(`<button class="btn-secondary" id="btnRetryAllTx">Resend All (${failedCount})</button>`);
-    if (doneCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnClearDoneTx">Clear Done</button>`);
-    $('transfersHeaderActions').innerHTML = headerBtns.join('');
-    document.getElementById('btnViewAllHeaderTx')?.addEventListener('click', () => { showAllTransfers = !showAllTransfers; render(state); });
-    document.getElementById('btnCancelAllTx')?.addEventListener('click', () => api.cancelAllTransfers());
-    document.getElementById('btnRetryAllTx')?.addEventListener('click', () => api.retryAllFailed().catch((e) => showToast(cleanError(e.message), 'error')));
-    document.getElementById('btnClearDoneTx')?.addEventListener('click', () => api.clearCompletedTransfers());
+    if ($('transfersHeading').textContent !== nextHeading) {
+      $('transfersHeading').textContent = nextHeading;
+    }
+    const headerSig = `${transfers.length}|${showAllTransfers}|${activeCount > 0 || queuedCount > 0}|${failedCount}|${doneCount > 0}`;
+    if (headerSig !== lastTransfersHeaderSig) {
+      lastTransfersHeaderSig = headerSig;
+      const headerBtns = [];
+      if (transfers.length > 5) headerBtns.push(`<button class="btn-secondary" id="btnViewAllHeaderTx" style="color:var(--cyan)">${showAllTransfers ? 'Show Less' : `View All (${transfers.length})`}</button>`);
+      if (activeCount > 0 || queuedCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnCancelAllTx" style="color:var(--danger)">Cancel All</button>`);
+      if (failedCount > 0) headerBtns.push(`<button class="btn-secondary" id="btnRetryAllTx">Resend All (${failedCount})</button>`);
+      if (doneCount > 0) headerBtns.push(`<button class="btn-ghost" id="btnClearDoneTx">Clear Done</button>`);
+      $('transfersHeaderActions').innerHTML = headerBtns.join('');
+      document.getElementById('btnViewAllHeaderTx')?.addEventListener('click', () => { showAllTransfers = !showAllTransfers; lastTransfersStructSig = ''; render(state); });
+      document.getElementById('btnCancelAllTx')?.addEventListener('click', () => api.cancelAllTransfers());
+      document.getElementById('btnRetryAllTx')?.addEventListener('click', () => api.retryAllFailed().catch((e) => showToast(cleanError(e.message), 'error')));
+      document.getElementById('btnClearDoneTx')?.addEventListener('click', () => api.clearCompletedTransfers());
+    }
 
     const visible = showAllTransfers ? transfers : transfers.slice(0, 5);
-    const rowsHtml = visible.map((t) => {
-      const pct = Math.round((t.progress || 0) * 100);
-      const speedText = t.speedBps ? `${formatBytes(t.speedBps)}/s` : 'Starting…';
-      const remaining = Math.max(0, (t.totalBytes || 0) - (t.transferredBytes || 0));
-      const eta = t.status === 'active' ? formatEta(remaining, t.speedBps) : '';
-      const cls = t.status === 'completed' ? 'done' : (t.status === 'failed' || t.status === 'cancelled') ? 'failed' : '';
-      const label = t.direction === 'send' ? `To ${t.peerName}` : `From ${t.peerName}`;
-      const bytesText = t.totalBytes > 0 ? `${formatBytes(t.transferredBytes || 0)} / ${formatBytes(t.totalBytes)}` : formatBytes(t.transferredBytes || 0);
-      const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'queued' ? 'Queued' : t.status === 'cancelled' ? 'Cancelled' : t.status === 'failed' ? 'Failed' : speedText;
-      const actionBtn = (t.status === 'active' || t.status === 'queued')
-        ? `<button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;color:var(--danger)" data-cancel-tx="${escapeHtml(t.id)}">Cancel</button>`
-        : ((t.status === 'failed' || t.status === 'cancelled') && t.retryAvailable
-          ? `<button class="btn-secondary" style="padding:4px 10px;font-size:11.5px;color:var(--cyan)" data-retry-tx="${escapeHtml(t.id)}">${t.direction === 'send' ? 'Resend' : 'Retry'}</button>`
-          : '');
-      return `
-        <div class="transfer-row">
-          <div class="transfer-head">
-            <span class="transfer-name">${escapeHtml(t.fileName)}</span>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span class="speed-pill ${cls}">${escapeHtml(badgeText)}</span>
-              ${actionBtn}
+    const structSig = `${showAllTransfers}|${transfers.length > 5}|` + visible.map((t) => `${t.id}:${t.status}:${Boolean(t.retryAvailable)}`).join(',');
+    if (structSig !== lastTransfersStructSig) {
+      lastTransfersStructSig = structSig;
+      const rowsHtml = visible.map((t) => {
+        const pct = Math.round((t.progress || 0) * 100);
+        const speedText = t.speedBps ? `${formatBytes(t.speedBps)}/s` : 'Starting…';
+        const remaining = Math.max(0, (t.totalBytes || 0) - (t.transferredBytes || 0));
+        const eta = t.status === 'active' ? formatEta(remaining, t.speedBps) : '';
+        const cls = t.status === 'completed' ? 'done' : (t.status === 'failed' || t.status === 'cancelled') ? 'failed' : '';
+        const label = t.direction === 'send' ? `To ${t.peerName}` : `From ${t.peerName}`;
+        const bytesText = t.totalBytes > 0 ? `${formatBytes(t.transferredBytes || 0)} / ${formatBytes(t.totalBytes)}` : formatBytes(t.transferredBytes || 0);
+        const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'queued' ? 'Queued' : t.status === 'cancelled' ? 'Cancelled' : t.status === 'failed' ? 'Failed' : speedText;
+        const actionBtn = (t.status === 'active' || t.status === 'queued')
+          ? `<button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;color:var(--danger)" data-cancel-tx="${escapeHtml(t.id)}">Cancel</button>`
+          : ((t.status === 'failed' || t.status === 'cancelled') && t.retryAvailable
+            ? `<button class="btn-secondary" style="padding:4px 10px;font-size:11.5px;color:var(--cyan)" data-retry-tx="${escapeHtml(t.id)}">${t.direction === 'send' ? 'Resend' : 'Retry'}</button>`
+            : '');
+        return `
+          <div class="transfer-row" data-tx-id="${escapeHtml(t.id)}">
+            <div class="transfer-head">
+              <span class="transfer-name">${escapeHtml(t.fileName)}</span>
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="speed-pill ${cls}" data-tx-badge>${escapeHtml(badgeText)}</span>
+                ${actionBtn}
+              </div>
+            </div>
+            <div class="progress-track"><div class="progress-fill ${cls}" data-tx-bar style="width:${pct}%"></div></div>
+            <div class="transfer-foot">
+              <span class="transfer-meta" data-tx-bytes>${escapeHtml(label)} • ${bytesText}</span>
+              <span class="transfer-meta" data-tx-pct>${pct}%${eta ? ` • ${eta}` : ''}</span>
             </div>
           </div>
-          <div class="progress-track"><div class="progress-fill ${cls}" style="width:${pct}%"></div></div>
-          <div class="transfer-foot">
-            <span class="transfer-meta">${escapeHtml(label)} • ${bytesText}</span>
-            <span class="transfer-meta">${pct}%${eta ? ` • ${eta}` : ''}</span>
+        `;
+      }).join('');
+      const toggleBtn = transfers.length > 5
+        ? `<button class="btn-ghost full-width" id="btnToggleAllTx" style="margin-top:6px">${showAllTransfers ? 'Show fewer' : `Show all ${transfers.length} files`}</button>`
+        : '';
+      $('transfersList').innerHTML = rowsHtml + toggleBtn;
+      $('transfersList').querySelectorAll('[data-cancel-tx]').forEach((b) => b.addEventListener('click', () => api.cancelTransfer(b.getAttribute('data-cancel-tx'))));
+      $('transfersList').querySelectorAll('[data-retry-tx]').forEach((b) => b.addEventListener('click', () => api.retryTransfer(b.getAttribute('data-retry-tx')).catch((e) => showToast(cleanError(e.message), 'error'))));
+      document.getElementById('btnToggleAllTx')?.addEventListener('click', () => { showAllTransfers = !showAllTransfers; lastTransfersStructSig = ''; render(state); });
+    } else {
+      // Smooth in-place progress update without touching DOM structure or re-triggering animations
+      for (const t of visible) {
+        const row = $('transfersList').querySelector(`[data-tx-id="${CSS.escape(t.id)}"]`);
+        if (!row) continue;
+        const pct = Math.round((t.progress || 0) * 100);
+        const speedText = t.speedBps ? `${formatBytes(t.speedBps)}/s` : 'Starting…';
+        const remaining = Math.max(0, (t.totalBytes || 0) - (t.transferredBytes || 0));
+        const eta = t.status === 'active' ? formatEta(remaining, t.speedBps) : '';
+        const label = t.direction === 'send' ? `To ${t.peerName}` : `From ${t.peerName}`;
+        const bytesText = t.totalBytes > 0 ? `${formatBytes(t.transferredBytes || 0)} / ${formatBytes(t.totalBytes)}` : formatBytes(t.transferredBytes || 0);
+        const badgeText = t.status === 'completed' ? `Done • ${speedText}` : t.status === 'queued' ? 'Queued' : t.status === 'cancelled' ? 'Cancelled' : t.status === 'failed' ? 'Failed' : speedText;
+        const bar = row.querySelector('[data-tx-bar]');
+        if (bar) bar.style.width = `${pct}%`;
+        const badge = row.querySelector('[data-tx-badge]');
+        if (badge && badge.textContent !== badgeText) badge.textContent = badgeText;
+        const bytesEl = row.querySelector('[data-tx-bytes]');
+        const nextBytes = `${label} • ${bytesText}`;
+        if (bytesEl && bytesEl.textContent !== nextBytes) bytesEl.textContent = nextBytes;
+        const pctEl = row.querySelector('[data-tx-pct]');
+        const nextPct = `${pct}%${eta ? ` • ${eta}` : ''}`;
+        if (pctEl && pctEl.textContent !== nextPct) pctEl.textContent = nextPct;
+      }
+    }
+  }
+
+  // Clipboard feed (only rebuild when clipboard actually changed)
+  const clipSig = clipboard.map((c) => `${c.id}:${c.direction || 'receive'}`).join(',');
+  if (clipSig !== lastClipSig) {
+    lastClipSig = clipSig;
+    $('clipboardList').innerHTML = clipboard.length === 0
+      ? `<div class="empty-state"><h4>No snippets yet</h4><p>Sent and received text or links appear here with different colors.</p></div>`
+      : clipboard.map((c) => {
+        const isSent = c.direction === 'send';
+        const dirBadge = isSent
+          ? `<span class="dir-badge clip-sent">SENT</span>`
+          : `<span class="dir-badge clip-recv">RECV</span>`;
+        const rowCls = isSent ? 'list-row clip-row-sent' : 'list-row clip-row-recv';
+        const metaLabel = isSent ? `To ${escapeHtml(c.fromName || 'Device')}` : `From ${escapeHtml(c.fromName || 'Device')}`;
+        return `
+        <div class="${rowCls}">
+          ${dirBadge}
+          <div class="list-main">
+            <div class="list-title" style="white-space:pre-wrap;word-break:break-word">${escapeHtml(c.text)}</div>
+            <div class="list-sub">${metaLabel} • ${new Date(c.receivedAt).toLocaleTimeString()}</div>
+          </div>
+          <div class="list-actions">
+            ${c.isUrl ? `<button class="btn-secondary" data-open-url="${escapeHtml(c.text)}">Open</button>` : ''}
+            <button class="btn-secondary" data-copy="${escapeHtml(c.text)}">Copy</button>
+            <button class="btn-ghost" style="color:var(--danger)" data-del-clip="${escapeHtml(c.id)}" title="Delete">×</button>
           </div>
         </div>
       `;
-    }).join('');
-    const toggleBtn = transfers.length > 5
-      ? `<button class="btn-ghost full-width" id="btnToggleAllTx" style="margin-top:6px">${showAllTransfers ? 'Show fewer' : `Show all ${transfers.length} files`}</button>`
-      : '';
-    $('transfersList').innerHTML = rowsHtml + toggleBtn;
-    $('transfersList').querySelectorAll('[data-cancel-tx]').forEach((b) => b.addEventListener('click', () => api.cancelTransfer(b.getAttribute('data-cancel-tx'))));
-    $('transfersList').querySelectorAll('[data-retry-tx]').forEach((b) => b.addEventListener('click', () => api.retryTransfer(b.getAttribute('data-retry-tx')).catch((e) => showToast(cleanError(e.message), 'error'))));
-    document.getElementById('btnToggleAllTx')?.addEventListener('click', () => { showAllTransfers = !showAllTransfers; render(state); });
-  }
+      }).join('');
 
-  // Clipboard target dropdown + feed
-  const targetSel = $('clipTarget');
-  const prevTarget = targetSel.value;
-  if (peers.length === 0) {
-    targetSel.innerHTML = `<option value="">No nearby devices</option>`;
-  } else {
-    targetSel.innerHTML = peers.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.type)})</option>`).join('');
-    if (peers.some((p) => p.id === prevTarget)) targetSel.value = prevTarget;
-  }
-
-  $('clipboardList').innerHTML = clipboard.length === 0
-    ? `<div class="empty-state"><h4>No snippets yet</h4><p>Sent and received text or links appear here with different colors.</p></div>`
-    : clipboard.map((c) => {
-      const isSent = c.direction === 'send';
-      const dirBadge = isSent
-        ? `<span class="dir-badge clip-sent">SENT</span>`
-        : `<span class="dir-badge clip-recv">RECV</span>`;
-      const rowCls = isSent ? 'list-row clip-row-sent' : 'list-row clip-row-recv';
-      const metaLabel = isSent ? `To ${escapeHtml(c.fromName || 'Device')}` : `From ${escapeHtml(c.fromName || 'Device')}`;
-      return `
-      <div class="${rowCls}">
-        ${dirBadge}
-        <div class="list-main">
-          <div class="list-title" style="white-space:pre-wrap;word-break:break-word">${escapeHtml(c.text)}</div>
-          <div class="list-sub">${metaLabel} • ${new Date(c.receivedAt).toLocaleTimeString()}</div>
-        </div>
-        <div class="list-actions">
-          ${c.isUrl ? `<button class="btn-secondary" data-open-url="${escapeHtml(c.text)}">Open</button>` : ''}
-          <button class="btn-secondary" data-copy="${escapeHtml(c.text)}">Copy</button>
-          <button class="btn-ghost" style="color:var(--danger)" data-del-clip="${escapeHtml(c.id)}" title="Delete">×</button>
-        </div>
-      </div>
-    `;
-    }).join('');
-
-  $('clipboardList').querySelectorAll('[data-copy]').forEach((b) => {
-    b.addEventListener('click', () => { api.copyText(b.getAttribute('data-copy')); showToast('Copied to clipboard', 'success'); });
-  });
-  $('clipboardList').querySelectorAll('[data-open-url]').forEach((b) => {
-    b.addEventListener('click', () => api.openUrl(b.getAttribute('data-open-url')));
-  });
-  $('clipboardList').querySelectorAll('[data-del-clip]').forEach((b) => {
-    b.addEventListener('click', () => api.deleteClipboardItem(b.getAttribute('data-del-clip')));
-  });
-
-  // History with thumbnails, filters, Open & Folder buttons on both Sent & Received
-  const filteredHistory = history.filter((h) => historyFilter === 'all' ? true : h.direction === historyFilter);
-  $('historyList').innerHTML = filteredHistory.length === 0
-    ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent, received, and stopped files appear here with Open and Folder buttons.</p></div>`
-    : filteredHistory.map((h) => {
-      const cat = fileCategoryOf(h.fileName, h.mime || '');
-      const wantsThumb = api.isElectron && h.path && (cat === 'Images' || cat === 'Videos' || cat === 'PDF');
-      const cached = wantsThumb && historyThumbCache.has(h.path) ? historyThumbCache.get(h.path) : '';
-      const initialUrl = cached || (wantsThumb && cat === 'Images' && !historyThumbCache.has(h.path) ? localPathToFileUrl(h.path) : '');
-      return `
-      <div class="list-row">
-        ${fileThumbHtml(h.fileName, h.mime || '', initialUrl, wantsThumb ? h.path : '')}
-        <span class="dir-badge ${h.direction === 'send' ? 'out' : 'in'}">${h.direction === 'send' ? 'SENT' : 'RECV'}</span>
-        <div class="list-main">
-          <div class="list-title">${escapeHtml(h.fileName)}</div>
-          <div class="list-sub">${formatBytes(h.size)} • ${h.direction === 'send' ? 'To' : 'From'} ${escapeHtml(h.peerName)} • ${escapeHtml((h.status || 'completed').toUpperCase())} • ${new Date(h.timestamp).toLocaleString()}</div>
-        </div>
-        <div class="list-actions">
-          ${h.path ? `<button class="btn-secondary" data-open-file="${escapeHtml(h.path)}">Open</button><button class="btn-ghost" data-reveal-file="${escapeHtml(h.path)}">Folder</button>` : ''}
-          <button class="btn-ghost" style="color:var(--danger)" data-del-hist="${escapeHtml(h.id)}">×</button>
-        </div>
-      </div>
-    `;
-    }).join('');
-  $('historyList').querySelectorAll('[data-open-file]').forEach((b) => b.addEventListener('click', () => api.openFile(b.getAttribute('data-open-file'))));
-  $('historyList').querySelectorAll('[data-reveal-file]').forEach((b) => b.addEventListener('click', () => api.revealFile(b.getAttribute('data-reveal-file'))));
-  $('historyList').querySelectorAll('[data-del-hist]').forEach((b) => b.addEventListener('click', () => api.deleteHistoryItem(b.getAttribute('data-del-hist'))));
-  $('historyList').querySelectorAll('img').forEach((img) => {
-    img.addEventListener('error', () => {
-      const box = img.parentElement;
-      if (!box) return;
-      const lbl = box.getAttribute('data-thumb-label') || 'IMG';
-      const clr = box.getAttribute('data-thumb-color') || '#06B6D4';
-      box.style.display = 'flex';
-      box.style.alignItems = 'center';
-      box.style.justifyContent = 'center';
-      box.style.fontSize = '10.5px';
-      box.style.fontWeight = '800';
-      box.style.color = clr;
-      box.textContent = lbl;
+    $('clipboardList').querySelectorAll('[data-copy]').forEach((b) => {
+      b.addEventListener('click', () => { api.copyText(b.getAttribute('data-copy')); showToast('Copied to clipboard', 'success'); });
     });
-  });
-  hydrateHistoryThumbs();
+    $('clipboardList').querySelectorAll('[data-open-url]').forEach((b) => {
+      b.addEventListener('click', () => api.openUrl(b.getAttribute('data-open-url')));
+    });
+    $('clipboardList').querySelectorAll('[data-del-clip]').forEach((b) => {
+      b.addEventListener('click', () => api.deleteClipboardItem(b.getAttribute('data-del-clip')));
+    });
+  }
+
+  // History with thumbnails (only rebuild when history or filter actually changed — zero flicker!)
+  const filteredHistory = history.filter((h) => historyFilter === 'all' ? true : h.direction === historyFilter);
+  const histSig = `${historyFilter}|` + filteredHistory.map((h) => `${h.id}:${h.status}`).join(',');
+  if (histSig !== lastHistorySig) {
+    lastHistorySig = histSig;
+    $('historyList').innerHTML = filteredHistory.length === 0
+      ? `<div class="empty-state"><h4>No transfers recorded</h4><p>Sent, received, and stopped files appear here with Open and Folder buttons.</p></div>`
+      : filteredHistory.map((h) => {
+        const cat = fileCategoryOf(h.fileName, h.mime || '');
+        const wantsThumb = api.isElectron && h.path && (cat === 'Images' || cat === 'Videos' || cat === 'PDF');
+        const cached = wantsThumb && historyThumbCache.has(h.path) ? historyThumbCache.get(h.path) : '';
+        const initialUrl = cached || (wantsThumb && cat === 'Images' && !historyThumbCache.has(h.path) ? localPathToFileUrl(h.path) : '');
+        return `
+        <div class="list-row">
+          ${fileThumbHtml(h.fileName, h.mime || '', initialUrl, wantsThumb ? h.path : '')}
+          <span class="dir-badge ${h.direction === 'send' ? 'out' : 'in'}">${h.direction === 'send' ? 'SENT' : 'RECV'}</span>
+          <div class="list-main">
+            <div class="list-title">${escapeHtml(h.fileName)}</div>
+            <div class="list-sub">${formatBytes(h.size)} • ${h.direction === 'send' ? 'To' : 'From'} ${escapeHtml(h.peerName)} • ${escapeHtml((h.status || 'completed').toUpperCase())} • ${new Date(h.timestamp).toLocaleString()}</div>
+          </div>
+          <div class="list-actions">
+            ${h.path ? `<button class="btn-secondary" data-open-file="${escapeHtml(h.path)}">Open</button><button class="btn-ghost" data-reveal-file="${escapeHtml(h.path)}">Folder</button>` : ''}
+            <button class="btn-ghost" style="color:var(--danger)" data-del-hist="${escapeHtml(h.id)}">×</button>
+          </div>
+        </div>
+      `;
+      }).join('');
+    $('historyList').querySelectorAll('[data-open-file]').forEach((b) => b.addEventListener('click', () => api.openFile(b.getAttribute('data-open-file'))));
+    $('historyList').querySelectorAll('[data-reveal-file]').forEach((b) => b.addEventListener('click', () => api.revealFile(b.getAttribute('data-reveal-file'))));
+    $('historyList').querySelectorAll('[data-del-hist]').forEach((b) => b.addEventListener('click', () => api.deleteHistoryItem(b.getAttribute('data-del-hist'))));
+    $('historyList').querySelectorAll('img').forEach((img) => {
+      img.addEventListener('error', () => {
+        const box = img.parentElement;
+        if (!box) return;
+        const lbl = box.getAttribute('data-thumb-label') || 'IMG';
+        const clr = box.getAttribute('data-thumb-color') || '#06B6D4';
+        box.style.display = 'flex';
+        box.style.alignItems = 'center';
+        box.style.justifyContent = 'center';
+        box.style.fontSize = '10.5px';
+        box.style.fontWeight = '800';
+        box.style.color = clr;
+        box.textContent = lbl;
+      });
+    });
+    hydrateHistoryThumbs();
+  }
 
   // Pending incoming prompt
   if (pendingRequests.length > 0) {

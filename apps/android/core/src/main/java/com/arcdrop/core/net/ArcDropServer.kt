@@ -48,9 +48,10 @@ class ArcDropServer(
         fun currentPin(): String
         fun isAutoAccept(): Boolean
         fun isAccepting(): Boolean
-        fun isAuthorized(fromId: String?, pin: String?, token: String?): Boolean
+        fun isAuthorized(fromId: String?, pin: String?, token: String?, fromFingerprint: String? = null): Boolean
         fun isTokenValid(token: String?): Boolean
         fun onPairedDevice(id: String, name: String, type: String, platform: String, fingerprint: String, token: String)
+        fun onFileSentViaDownload(item: InboxItem, remoteHost: String, receiverName: String?, receiverType: String?) {}
         fun downloadDir(): File
         fun openUploadDestination(rawName: String, mime: String): UploadDestination
         fun inboxItems(): List<InboxItem>
@@ -132,8 +133,8 @@ class ArcDropServer(
                     client.soTimeout = 120_000
                     runCatching {
                         client.tcpNoDelay = true
-                        client.receiveBufferSize = 1024 * 1024
-                        client.sendBufferSize = 1024 * 1024
+                        client.receiveBufferSize = 2 * 1024 * 1024
+                        client.sendBufferSize = 2 * 1024 * 1024
                     }
                     executor.execute { handleConnection(client) }
                 } catch (_: Exception) {
@@ -151,9 +152,12 @@ class ArcDropServer(
         executor.shutdownNow()
     }
 
-    fun respondToSession(sessionId: String, accept: Boolean): IncomingSession? {
+    fun respondToSession(sessionId: String, accept: Boolean, pairedToken: String? = null): IncomingSession? {
         val session = sessions[sessionId] ?: return null
         if (session.status != "pending") return null
+        if (accept && !pairedToken.isNullOrBlank()) {
+            session.pairedToken = pairedToken
+        }
         session.status = if (accept) "accepted" else "rejected"
         session.reason = if (accept) null else "Declined by receiver"
         return session
@@ -161,7 +165,7 @@ class ArcDropServer(
 
     private fun handleConnection(socket: Socket) {
         socket.use { s ->
-            val input = BufferedInputStream(s.getInputStream(), 512 * 1024)
+            val input = BufferedInputStream(s.getInputStream(), 1024 * 1024)
             val output = s.getOutputStream()
             val requestLine = readAsciiLine(input) ?: return
             val parts = requestLine.split(" ")
@@ -275,7 +279,7 @@ class ArcDropServer(
                 return
             }
 
-            val authorized = callbacks.isAuthorized(fromId, body.get("pin")?.asString, body.get("token")?.asString)
+            val authorized = callbacks.isAuthorized(fromId, body.get("pin")?.asString, body.get("token")?.asString, fromFp)
             val autoAccept = authorized || callbacks.isAutoAccept()
             val uploadToken = NetUtils.generateToken()
             val session = IncomingSession(
@@ -307,7 +311,9 @@ class ArcDropServer(
             if (session == null) {
                 sendJson(output, 404, mapOf("status" to "rejected", "reason" to "Session not found"))
             } else if (session.status == "accepted") {
-                sendJson(output, 200, mapOf("status" to "accepted", "uploadToken" to session.uploadToken))
+                val resp = mutableMapOf<String, Any>("status" to "accepted", "uploadToken" to session.uploadToken)
+                session.pairedToken?.takeIf { it.isNotBlank() }?.let { resp["pairedToken"] = it }
+                sendJson(output, 200, resp)
             } else {
                 sendJson(output, 200, mapOf("status" to session.status, "reason" to (session.reason ?: "")))
             }
@@ -418,8 +424,12 @@ class ArcDropServer(
                 append("Connection: close\r\n\r\n")
             }
             output.write(header.toByteArray(Charsets.US_ASCII))
-            BufferedInputStream(stream, 512 * 1024).use { it.copyTo(output, 512 * 1024) }
+            BufferedInputStream(stream, 1024 * 1024).use { it.copyTo(output, 1024 * 1024) }
             output.flush()
+            val rxName = headers["x-arcdrop-from-name"]?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            val rxType = headers["x-arcdrop-from-type"]
+            val remoteIp = socket.inetAddress?.hostAddress.orEmpty()
+            callbacks.onFileSentViaDownload(item, remoteIp, rxName, rxType)
             return
         }
 
@@ -477,7 +487,7 @@ class ArcDropServer(
         )
 
         try {
-            BufferedOutputStream(dest.outputStream, 512 * 1024).use { out ->
+            BufferedOutputStream(dest.outputStream, 1024 * 1024).use { out ->
                 val onBytes: (ByteArray, Int) -> Unit = { buf, len ->
                     if (cancelFlag.get()) throw IllegalStateException("Cancelled by user")
                     received += len
@@ -487,7 +497,7 @@ class ArcDropServer(
                     digest.update(buf, 0, len)
                     out.write(buf, 0, len)
                     val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastEmitMs >= 100L) {
+                    if (nowMs - lastEmitMs >= 220L) {
                         val elapsedSec = ((System.nanoTime() - startedAt) / 1_000_000_000.0).coerceAtLeast(0.05)
                         callbacks.onTransferProgress(
                             TransferProgress(
@@ -589,7 +599,7 @@ class ArcDropServer(
     }
 
     private fun copyFixed(input: InputStream, length: Long, onBytes: (ByteArray, Int) -> Unit) {
-        val buf = ByteArray(256 * 1024)
+        val buf = ByteArray(1024 * 1024)
         var remaining = length
         while (remaining > 0L) {
             val toRead = minOf(buf.size.toLong(), remaining).toInt()
@@ -601,7 +611,7 @@ class ArcDropServer(
     }
 
     private fun copyUntilEof(input: InputStream, onBytes: (ByteArray, Int) -> Unit) {
-        val buf = ByteArray(256 * 1024)
+        val buf = ByteArray(1024 * 1024)
         while (true) {
             val read = input.read(buf)
             if (read <= 0) break
@@ -610,7 +620,7 @@ class ArcDropServer(
     }
 
     private fun copyChunked(input: InputStream, onBytes: (ByteArray, Int) -> Unit) {
-        val buf = ByteArray(256 * 1024)
+        val buf = ByteArray(1024 * 1024)
         while (true) {
             val sizeLine = readAsciiLine(input) ?: break
             val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break

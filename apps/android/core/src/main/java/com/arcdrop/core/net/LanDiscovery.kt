@@ -68,10 +68,13 @@ class LanDiscovery(
 
         txThread = thread(isDaemon = true, name = "arcdrop-udp-tx") {
             sendPacket("discover")
+            sendPacket("announce")
+            try { Thread.sleep(300) } catch (_: InterruptedException) { return@thread }
+            sendPacket("discover")
             while (running.get()) {
                 sendPacket("announce")
                 try {
-                    Thread.sleep(3000)
+                    Thread.sleep(2200)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -83,6 +86,8 @@ class LanDiscovery(
         thread(isDaemon = true) {
             sendPacket("discover")
             sendPacket("announce")
+            try { Thread.sleep(300) } catch (_: InterruptedException) { return@thread }
+            sendPacket("discover")
         }
     }
 

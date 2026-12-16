@@ -66,8 +66,8 @@ class ArcDropClient(private val context: Context) {
         private fun tune(s: Socket): Socket = s.apply {
             runCatching {
                 tcpNoDelay = true
-                sendBufferSize = 1024 * 1024
-                receiveBufferSize = 1024 * 1024
+                sendBufferSize = 2 * 1024 * 1024
+                receiveBufferSize = 2 * 1024 * 1024
             }
         }
         override fun createSocket(): Socket = tune(delegate.createSocket())
@@ -186,7 +186,7 @@ class ArcDropClient(private val context: Context) {
         }
     }
 
-    data class SendSessionHandle(val sessionId: String, val uploadToken: String)
+    data class SendSessionHandle(val sessionId: String, val uploadToken: String, val pairedToken: String? = null)
 
     suspend fun openSendSession(
         peer: PeerDevice,
@@ -223,6 +223,7 @@ class ArcDropClient(private val context: Context) {
         }
 
         val deadline = System.currentTimeMillis() + 65_000L
+        var pairedToken: String? = null
         while (status == "pending" && System.currentTimeMillis() < deadline) {
             delay(400)
             val pollReq = Request.Builder()
@@ -233,6 +234,7 @@ class ArcDropClient(private val context: Context) {
                 val obj = gson.fromJson(res.body?.string().orEmpty(), JsonObject::class.java)
                 status = obj.get("status")?.asString ?: "rejected"
                 uploadToken = obj.get("uploadToken")?.asString ?: uploadToken
+                pairedToken = obj.get("pairedToken")?.asString ?: pairedToken
                 reason = obj.get("reason")?.asString ?: reason
             }
         }
@@ -243,7 +245,7 @@ class ArcDropClient(private val context: Context) {
                     ?: if (status == "pending") "Request timed out" else "Transfer declined"
             )
         }
-        SendSessionHandle(sessionId, uploadToken!!)
+        SendSessionHandle(sessionId, uploadToken!!, pairedToken)
     }
 
     suspend fun uploadSingleFile(
@@ -285,8 +287,8 @@ class ArcDropClient(private val context: Context) {
                     else -> null
                 } ?: throw IllegalStateException("Cannot open ${f.name}")
 
-                BufferedInputStream(rawStream, 512 * 1024).use { ins ->
-                    val buf = ByteArray(256 * 1024)
+                BufferedInputStream(rawStream, 1024 * 1024).use { ins ->
+                    val buf = ByteArray(1024 * 1024)
                     var sent = 0L
                     var lastEmitMs = 0L
                     while (true) {
@@ -297,7 +299,7 @@ class ArcDropClient(private val context: Context) {
                         sent += r
                         totalSent = sent
                         val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastEmitMs >= 100L) {
+                        if (nowMs - lastEmitMs >= 220L) {
                             val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.05)
                             onProgress(
                                 TransferProgress(
@@ -481,6 +483,7 @@ class ArcDropClient(private val context: Context) {
         downloadDir: File,
         customTreeUri: Uri?,
         token: String?,
+        self: DeviceInfo? = null,
         onTransferRegistered: (String) -> Unit = {},
         transferId: String = "pull-${UUID.randomUUID()}",
         onProgress: (TransferProgress) -> Unit
@@ -494,6 +497,10 @@ class ArcDropClient(private val context: Context) {
             .url("http://${peer.host}:${peer.port}/api/v1/download/${enc(item.id)}$qs")
             .get()
         if (!token.isNullOrBlank()) builder.header("X-ArcDrop-Token", token)
+        if (self != null) {
+            builder.header("X-ArcDrop-From-Name", enc(self.name))
+            builder.header("X-ArcDrop-From-Type", self.type)
+        }
 
         var totalBytes = item.size
         var received = 0L
@@ -528,8 +535,12 @@ class ArcDropClient(private val context: Context) {
                 if (totalBytes <= 0L && body.contentLength() > 0L) totalBytes = body.contentLength()
 
                 val rawOut = if (customTreeUri != null) {
-                    val docId = DocumentsContract.getTreeDocumentId(customTreeUri)
-                    val parentDoc = DocumentsContract.buildDocumentUriUsingTree(customTreeUri, docId)
+                    val parentDoc = if (DocumentsContract.isDocumentUri(context, customTreeUri)) {
+                        customTreeUri
+                    } else {
+                        val docId = DocumentsContract.getTreeDocumentId(customTreeUri)
+                        DocumentsContract.buildDocumentUriUsingTree(customTreeUri, docId)
+                    }
                     val created = DocumentsContract.createDocument(context.contentResolver, parentDoc, item.mime, savedName)
                         ?: throw IllegalStateException("Cannot create file in chosen folder")
                     createdDocUri = created
@@ -546,9 +557,9 @@ class ArcDropClient(private val context: Context) {
                     FileOutputStream(p)
                 }
 
-                BufferedInputStream(body.byteStream(), 512 * 1024).use { ins ->
-                    BufferedOutputStream(rawOut, 512 * 1024).use { out ->
-                        val buf = ByteArray(256 * 1024)
+                BufferedInputStream(body.byteStream(), 1024 * 1024).use { ins ->
+                    BufferedOutputStream(rawOut, 1024 * 1024).use { out ->
+                        val buf = ByteArray(1024 * 1024)
                         var lastEmitMs = 0L
                         while (true) {
                             if (cancelFlag.get()) throw IOException("Cancelled by user")
@@ -558,7 +569,7 @@ class ArcDropClient(private val context: Context) {
                             out.write(buf, 0, r)
                             received += r
                             val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastEmitMs >= 100L) {
+                            if (nowMs - lastEmitMs >= 220L) {
                                 val elapsedSec = ((System.nanoTime() - startNano) / 1_000_000_000.0).coerceAtLeast(0.05)
                                 onProgress(
                                     TransferProgress(
