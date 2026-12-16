@@ -20,8 +20,9 @@ import com.arcdrop.core.model.TransferProgress
 import com.arcdrop.core.net.NetUtils
 
 /**
- * Keeps CPU and Wi-Fi radio awake with a low-priority ongoing progress notification
- * while files are actively transferring or queued, preventing Android background kills.
+ * Keeps CPU, HTTP server, UDP discovery, and Wi-Fi radio awake with a low-priority
+ * ongoing notification during active transfers AND for at least 5+ minutes after
+ * the app moves to the background, goes inactive, or the screen locks (Mobile & TV).
  */
 class ArcDropTransferService : Service() {
 
@@ -36,24 +37,24 @@ class ArcDropTransferService : Service() {
         when (intent?.action) {
             ACTION_CANCEL_ALL -> {
                 ArcDropRuntime.peek()?.cancelAllTransfers()
-                releaseLocks()
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
+                return START_STICKY
             }
             ACTION_STOP -> {
+                serviceRunning = false
+                lastUpdateMs = 0L
                 releaseLocks()
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
-                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "ArcDrop Transfer"
-                val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Transferring files over Wi-Fi…"
+                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "ArcDrop Ready"
+                val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Listening for files & text on Wi-Fi"
                 val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
                 val isSending = intent?.getBooleanExtra(EXTRA_IS_SENDING, true) ?: true
+                val isTransferring = intent?.getBooleanExtra(EXTRA_TRANSFERRING, false) ?: false
                 acquireLocks()
-                val notification = buildNotification(title, text, progress, isSending)
+                val notification = buildNotification(title, text, progress, isSending, isTransferring)
                 runCatching {
                     val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -62,7 +63,6 @@ class ArcDropTransferService : Service() {
                     }
                     ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
                 }.onFailure {
-                    // Fallback: post non-foreground update if OS blocked FGS start
                     runCatching {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                         nm.notify(NOTIFICATION_ID, notification)
@@ -74,6 +74,7 @@ class ArcDropTransferService : Service() {
     }
 
     override fun onDestroy() {
+        serviceRunning = false
         releaseLocks()
         super.onDestroy()
     }
@@ -84,10 +85,10 @@ class ArcDropTransferService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "ArcDrop Transfers",
+                "ArcDrop Transfers & Background",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows progress and keeps Wi-Fi active during file transfers"
+                description = "Keeps Wi-Fi active during transfers and for 5+ minutes in background"
                 setShowBadge(false)
             }
             nm.createNotificationChannel(ch)
@@ -99,7 +100,8 @@ class ArcDropTransferService : Service() {
         title: String,
         text: String,
         progress: Int,
-        isSending: Boolean
+        isSending: Boolean,
+        isTransferring: Boolean
     ): Notification {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -108,12 +110,16 @@ class ArcDropTransferService : Service() {
             (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
         val openPi = launchIntent?.let { PendingIntent.getActivity(this, 10, it, piFlags) }
 
-        val cancelIntent = Intent(this, ArcDropTransferService::class.java).apply {
-            action = ACTION_CANCEL_ALL
+        val actionIntent = Intent(this, ArcDropTransferService::class.java).apply {
+            action = if (isTransferring) ACTION_CANCEL_ALL else ACTION_STOP
         }
-        val cancelPi = PendingIntent.getService(this, 11, cancelIntent, piFlags)
+        val actionPi = PendingIntent.getService(this, if (isTransferring) 11 else 12, actionIntent, piFlags)
 
-        val smallIcon = if (isSending) android.R.drawable.stat_sys_upload else android.R.drawable.stat_sys_download
+        val smallIcon = if (isTransferring) {
+            if (isSending) android.R.drawable.stat_sys_upload else android.R.drawable.stat_sys_download
+        } else {
+            android.R.drawable.stat_notify_sync_noanim
+        }
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(smallIcon)
             .setContentTitle(title)
@@ -122,13 +128,19 @@ class ArcDropTransferService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel All", cancelPi)
+            .setCategory(if (isTransferring) NotificationCompat.CATEGORY_PROGRESS else NotificationCompat.CATEGORY_SERVICE)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                if (isTransferring) "Cancel All" else "Stop",
+                actionPi
+            )
         if (openPi != null) builder.setContentIntent(openPi)
-        if (progress in 0..100) {
-            builder.setProgress(100, progress, false)
-        } else {
-            builder.setProgress(100, 0, true)
+        if (isTransferring) {
+            if (progress in 0..100) {
+                builder.setProgress(100, progress, false)
+            } else {
+                builder.setProgress(100, 0, true)
+            }
         }
         return builder.build()
     }
@@ -141,9 +153,8 @@ class ArcDropTransferService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(30 * 60 * 1000L) // safety cap: 30 minutes
-            }
+            // Hold CPU wake lock for up to 12 minutes per refresh (extended while active/queued)
+            wakeLock?.acquire(12 * 60 * 1000L)
         }
         runCatching {
             if (wifiLock == null) {
@@ -174,6 +185,7 @@ class ArcDropTransferService : Service() {
     }
 
     companion object {
+        const val KEEP_ALIVE_MS = 6 * 60 * 1000L // 6 minutes (guarantees minimum 5+ min)
         private const val CHANNEL_ID = "arcdrop_transfers"
         private const val NOTIFICATION_ID = 4582
         private const val ACTION_UPDATE = "com.arcdrop.action.TRANSFER_UPDATE"
@@ -183,6 +195,7 @@ class ArcDropTransferService : Service() {
         private const val EXTRA_TEXT = "text"
         private const val EXTRA_PROGRESS = "progress"
         private const val EXTRA_IS_SENDING = "is_sending"
+        private const val EXTRA_TRANSFERRING = "is_transferring"
 
         @Volatile
         private var serviceRunning = false
@@ -190,17 +203,24 @@ class ArcDropTransferService : Service() {
         @Volatile
         private var lastUpdateMs = 0L
 
+        @Volatile
+        private var lastWasTransferring = false
+
         fun sync(
             context: Context,
             active: TransferProgress?,
             queuedCount: Int,
-            activeCount: Int
+            activeCount: Int,
+            keepAliveActive: Boolean,
+            remainingBgSec: Int,
+            force: Boolean = false
         ) {
-            val totalPending = activeCount + queuedCount
-            if (totalPending <= 0) {
+            val isTransferring = (activeCount + queuedCount) > 0
+            if (!isTransferring && !keepAliveActive) {
                 if (serviceRunning) {
                     serviceRunning = false
                     lastUpdateMs = 0L
+                    lastWasTransferring = false
                     runCatching {
                         val stopIntent = Intent(context, ArcDropTransferService::class.java).apply {
                             action = ACTION_STOP
@@ -212,25 +232,41 @@ class ArcDropTransferService : Service() {
             }
 
             val now = System.currentTimeMillis()
-            if (serviceRunning && now - lastUpdateMs < 550L) return
+            val modeChanged = isTransferring != lastWasTransferring
+            val minGap = if (isTransferring) 550L else 20_000L
+            if (!force && serviceRunning && !modeChanged && now - lastUpdateMs < minGap) return
             lastUpdateMs = now
+            lastWasTransferring = isTransferring
             val wasRunning = serviceRunning
             serviceRunning = true
 
             val isSending = (active?.direction ?: "send") == "send"
             val pct = active?.let { (it.progress * 100).toInt().coerceIn(0, 100) } ?: -1
             val speed = active?.speedBps?.takeIf { it > 0L }?.let { NetUtils.formatSpeed(it) } ?: "Starting…"
-            val title = when {
-                active != null && queuedCount > 0 ->
-                    "${if (isSending) "Sending" else "Receiving"} ${active.fileName} (+$queuedCount queued)"
-                active != null ->
-                    "${if (isSending) "Sending" else "Receiving"} ${active.fileName}"
-                else -> "ArcDrop • $queuedCount queued"
-            }
-            val text = if (active != null) {
-                "${if (pct >= 0) "$pct% • " else ""}$speed • ${active.peerName}"
+
+            val title: String
+            val text: String
+            if (isTransferring) {
+                title = when {
+                    active != null && queuedCount > 0 ->
+                        "${if (isSending) "Sending" else "Receiving"} ${active.fileName} (+$queuedCount queued)"
+                    active != null ->
+                        "${if (isSending) "Sending" else "Receiving"} ${active.fileName}"
+                    else -> "ArcDrop • $queuedCount queued"
+                }
+                text = if (active != null) {
+                    "${if (pct >= 0) "$pct% • " else ""}$speed • ${active.peerName}"
+                } else {
+                    "Waiting to transfer over Wi-Fi…"
+                }
             } else {
-                "Waiting to transfer over Wi-Fi…"
+                title = "ArcDrop active in background"
+                text = if (remainingBgSec > 0) {
+                    val mins = (remainingBgSec + 59) / 60
+                    "Ready to send & receive for ~$mins min"
+                } else {
+                    "Listening for files & text on Wi-Fi"
+                }
             }
 
             val intent = Intent(context, ArcDropTransferService::class.java).apply {
@@ -239,6 +275,7 @@ class ArcDropTransferService : Service() {
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_PROGRESS, pct)
                 putExtra(EXTRA_IS_SENDING, isSending)
+                putExtra(EXTRA_TRANSFERRING, isTransferring)
             }
             runCatching {
                 if (!wasRunning) {
@@ -247,7 +284,6 @@ class ArcDropTransferService : Service() {
                     context.startService(intent)
                 }
             }.onFailure {
-                // Keep serviceRunning=false if Android blocked start from deep background
                 if (!wasRunning) serviceRunning = false
             }
         }

@@ -133,7 +133,8 @@ data class ClipboardItem(
     val fromName: String,
     val fromType: String,
     val isUrl: Boolean,
-    val receivedAt: Long
+    val receivedAt: Long,
+    val direction: String? = "receive"
 )
 
 data class PairPayload(

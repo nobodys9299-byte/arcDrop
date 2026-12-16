@@ -11,7 +11,19 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -96,6 +108,16 @@ class TvMainActivity : ComponentActivity() {
                 ArcDropTvApp(controller = controller)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        controller.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controller.setAppInForeground(false)
     }
 
     override fun onDestroy() {
@@ -196,11 +218,18 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val pulseTransition = rememberInfiniteTransition(label = "tvPulse")
+                        val pulseAlpha by pulseTransition.animateFloat(
+                            initialValue = 0.45f,
+                            targetValue = 1f,
+                            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse),
+                            label = "tvPulseAlpha"
+                        )
                         Box(
                             Modifier
                                 .size(9.dp)
                                 .clip(CircleShape)
-                                .background(if (state.accepting) ArcColors.Success else ArcColors.Danger)
+                                .background((if (state.accepting) ArcColors.Success else ArcColors.Danger).copy(alpha = if (state.accepting) pulseAlpha else 1f))
                         )
                         Text(
                             if (state.accepting) "Ready to receive" else "Paused",
@@ -213,41 +242,50 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                 }
             }
 
-            // Right Main 10-foot Stage
+            // Right Main 10-foot Stage with smooth transition
             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                when (section) {
-                    0 -> TvReceiveStage(state = state, controller = controller)
-                    1 -> TvHistoryStage(
-                        state = state,
-                        onOpen = { path, mime -> openPathOnTv(context, path, mime) },
-                        onAddFiles = {
-                            runCatching { sharePicker.launch(arrayOf("*/*")) }.onFailure {
-                                Toast.makeText(context, "No file picker found on this TV", Toast.LENGTH_SHORT).show()
+                AnimatedContent(
+                    targetState = section,
+                    transitionSpec = {
+                        (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 16 }) togetherWith
+                            (fadeOut(tween(160)) + slideOutHorizontally(tween(160)) { -it / 16 })
+                    },
+                    label = "tvStage"
+                ) { targetSection ->
+                    when (targetSection) {
+                        0 -> TvReceiveStage(state = state, controller = controller)
+                        1 -> TvHistoryStage(
+                            state = state,
+                            onOpen = { path, mime -> openPathOnTv(context, path, mime) },
+                            onAddFiles = {
+                                runCatching { sharePicker.launch(arrayOf("*/*")) }.onFailure {
+                                    Toast.makeText(context, "No file picker found on this TV", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onClear = { controller.clearHistory() }
+                        )
+                        2 -> TvSettingsStage(
+                            state = state,
+                            controller = controller,
+                            onPickFolder = {
+                                runCatching { folderPicker.launch(null) }.onFailure {
+                                    Toast.makeText(context, "No folder picker on this TV", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onAllowMedia = {
+                                val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    arrayOf(
+                                        Manifest.permission.READ_MEDIA_IMAGES,
+                                        Manifest.permission.READ_MEDIA_VIDEO,
+                                        Manifest.permission.READ_MEDIA_AUDIO
+                                    )
+                                } else {
+                                    arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                                }
+                                runCatching { mediaPermLauncher.launch(perms) }
                             }
-                        },
-                        onClear = { controller.clearHistory() }
-                    )
-                    2 -> TvSettingsStage(
-                        state = state,
-                        controller = controller,
-                        onPickFolder = {
-                            runCatching { folderPicker.launch(null) }.onFailure {
-                                Toast.makeText(context, "No folder picker on this TV", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onAllowMedia = {
-                            val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                arrayOf(
-                                    Manifest.permission.READ_MEDIA_IMAGES,
-                                    Manifest.permission.READ_MEDIA_VIDEO,
-                                    Manifest.permission.READ_MEDIA_AUDIO
-                                )
-                            } else {
-                                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-                            }
-                            runCatching { mediaPermLauncher.launch(perms) }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -336,8 +374,9 @@ private fun ArcDropTvApp(controller: ArcDropController) {
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
+                                val animProg by animateFloatAsState(tx.progress.coerceIn(0f, 1f), tween(180), label = "tvTxProg")
                                 LinearProgressIndicator(
-                                    progress = { tx.progress.coerceIn(0f, 1f) },
+                                    progress = { animProg },
                                     modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
                                     color = accent,
                                     trackColor = ArcColors.Border
@@ -550,8 +589,20 @@ private fun TvReceiveStage(state: ArcDropState, controller: ArcDropController) {
                 .border(1.5.dp, ArcColors.Indigo.copy(alpha = 0.45f), RoundedCornerShape(30.dp))
                 .padding(28.dp)
         ) {
-            QrCodeCard(content = state.pairUri, size = 250.dp)
+            QrCodeCard(content = state.pairUri, size = 240.dp)
             Text("Scan with ArcDrop Mobile", color = ArcColors.TextMuted, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "Tip: Connect to the same Wi-Fi or the other device's hotspot before scanning.",
+                color = ArcColors.Cyan,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .widthIn(max = 260.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ArcColors.Cyan.copy(alpha = 0.12f))
+                    .border(1.dp, ArcColors.Cyan.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            )
         }
     }
 }

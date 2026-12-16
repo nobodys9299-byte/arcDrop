@@ -98,6 +98,7 @@ async function main() {
           case 'retry-all': await engine.retryAllFailed(); return sendJson(res, 200, { ok: true });
           case 'clear-completed-transfers': engine.clearCompletedTransfers(); return sendJson(res, 200, { ok: true });
           case 'clear-clipboard': engine.clearClipboard(); return sendJson(res, 200, { ok: true });
+          case 'delete-clipboard-item': engine.deleteClipboardItem(body.id); return sendJson(res, 200, { ok: true });
           case 'open-folder': {
             const target = body.dirPath || engine.state.downloadDir;
             if (process.platform === 'win32') exec(`explorer "${target}"`);

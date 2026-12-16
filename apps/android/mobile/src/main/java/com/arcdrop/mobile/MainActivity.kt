@@ -1,6 +1,8 @@
 package com.arcdrop.mobile
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,6 +15,19 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -128,6 +143,16 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        controller.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controller.setAppInForeground(false)
     }
 
     override fun onDestroy() {
@@ -292,15 +317,23 @@ private fun ArcDropMobileApp(
                     .padding(padding)
                     .padding(horizontal = 16.dp)
             ) {
-                if (scannerOpen) {
-                    ScanQrOverlay(
-                        state = state,
-                        controller = controller,
-                        stagedUris = stagedUris,
-                        onClose = { scannerOpen = false }
-                    )
-                } else {
-                    when (tab) {
+                val navKey = if (scannerOpen) -1 else tab
+                AnimatedContent(
+                    targetState = navKey,
+                    transitionSpec = {
+                        val forward = targetState >= initialState
+                        (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { if (forward) it / 14 else -it / 14 }) togetherWith
+                            (fadeOut(tween(150)) + slideOutHorizontally(tween(150)) { if (forward) -it / 14 else it / 14 })
+                    },
+                    label = "mobileNav"
+                ) { currentKey ->
+                    when (currentKey) {
+                        -1 -> ScanQrOverlay(
+                            state = state,
+                            controller = controller,
+                            stagedUris = stagedUris,
+                            onClose = { scannerOpen = false }
+                        )
                         0 -> SendTab(
                             state = state,
                             stagedCount = stagedUris.size,
@@ -352,6 +385,18 @@ private fun ArcDropMobileApp(
                     QrCodeCard(content = state.pairUri, size = 210.dp)
                     Text("PIN ${state.pin}", color = ArcColors.Cyan, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 4.sp)
                     Text("${state.host}:${state.port}", color = ArcColors.TextMuted, fontSize = 12.5.sp)
+                    Text(
+                        "Tip: Connect to the same Wi-Fi or the other device's hotspot before scanning.",
+                        color = ArcColors.Cyan,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ArcColors.Cyan.copy(alpha = 0.12f))
+                            .border(1.dp, ArcColors.Cyan.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
                 }
             },
             confirmButton = {
@@ -955,7 +1000,14 @@ private fun SendTab(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(28.dp))
+                    val pulseTx = rememberInfiniteTransition(label = "radarPulse")
+                    val pulseScale by pulseTx.animateFloat(
+                        initialValue = 0.90f,
+                        targetValue = 1.12f,
+                        animationSpec = infiniteRepeatable(tween(950, easing = LinearEasing), RepeatMode.Reverse),
+                        label = "radarScale"
+                    )
+                    Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size((28f * pulseScale).dp))
                     Text("Searching local Wi-Fi…", color = ArcColors.TextPrimary, fontWeight = FontWeight.SemiBold)
                     Text(
                         "Open ArcDrop on your TV or computer, or tap Scan QR above.",
@@ -1104,8 +1156,13 @@ private fun TransferSpeedCard(
                 )
             }
         }
+        val animatedProgress by animateFloatAsState(
+            targetValue = t.progress.coerceIn(0f, 1f),
+            animationSpec = tween(180),
+            label = "txProgress"
+        )
         LinearProgressIndicator(
-            progress = { t.progress.coerceIn(0f, 1f) },
+            progress = { animatedProgress },
             modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
             color = barColor,
             trackColor = ArcColors.Border
@@ -1262,6 +1319,27 @@ private fun ScanQrOverlay(
             }
         }
         item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ArcColors.Cyan.copy(alpha = 0.12f))
+                    .border(1.dp, ArcColors.Cyan.copy(alpha = 0.38f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(ArcIcons.Spark, contentDescription = null, tint = ArcColors.Cyan, modifier = Modifier.size(18.dp))
+                Text(
+                    "Tip: First connect to the same Wi-Fi or the other device's hotspot before scanning to share at max speed.",
+                    color = ArcColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 16.sp
+                )
+            }
+        }
+        item {
             if (hasCamera) {
                 QrScannerView(
                     modifier = Modifier.fillMaxWidth().height(300.dp),
@@ -1369,7 +1447,7 @@ private fun ScanQrOverlay(
 @Composable
 private fun HistoryTab(state: ArcDropState, controller: ArcDropController) {
     val context = LocalContext.current
-    var histFilter by remember { mutableIntStateOf(0) } // 0 All, 1 Sent, 2 Received
+    var histFilter by remember { mutableIntStateOf(0) } // 0 All, 1 Sent, 2 Received, 3 Clipboard
     val filtered = state.history.filter {
         when (histFilter) {
             1 -> it.direction == "send"
@@ -1377,22 +1455,50 @@ private fun HistoryTab(state: ArcDropState, controller: ArcDropController) {
             else -> true
         }
     }
+    val sentColor = ArcColors.Cyan
+    val recvColor = ArcColors.Success
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
         item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("All", "Sent", "Received").forEachIndexed { idx, lbl ->
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LazyRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val tabs = listOf(
+                        "All",
+                        "Sent",
+                        "Received",
+                        if (state.clipboard.isNotEmpty()) "Clipboard (${state.clipboard.size})" else "Clipboard"
+                    )
+                    items(tabs.size) { idx ->
+                        val active = histFilter == idx
                         Surface(
-                            color = if (histFilter == idx) ArcColors.Cyan.copy(alpha = 0.2f) else ArcColors.Surface,
+                            color = if (active) ArcColors.Cyan.copy(alpha = 0.2f) else ArcColors.Surface,
                             shape = RoundedCornerShape(99.dp),
-                            modifier = Modifier.clickable { histFilter = idx }.border(1.dp, if (histFilter == idx) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(99.dp))
+                            modifier = Modifier
+                                .clickable { histFilter = idx }
+                                .border(1.dp, if (active) ArcColors.Cyan else ArcColors.Border, RoundedCornerShape(99.dp))
                         ) {
-                            Text(lbl, color = if (histFilter == idx) ArcColors.Cyan else ArcColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp))
+                            Text(
+                                tabs[idx],
+                                color = if (active) ArcColors.Cyan else ArcColors.TextMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
+                            )
                         }
                     }
                 }
-                if (state.history.isNotEmpty()) {
+                if (histFilter == 3 && state.clipboard.isNotEmpty()) {
+                    TextButton(onClick = { controller.clearClipboard() }) {
+                        Text("Clear", color = ArcColors.Danger, fontSize = 12.sp)
+                    }
+                } else if (histFilter != 3 && state.history.isNotEmpty()) {
                     TextButton(onClick = { controller.clearHistory() }) {
                         Text("Clear", color = ArcColors.Danger, fontSize = 12.sp)
                     }
@@ -1400,7 +1506,90 @@ private fun HistoryTab(state: ArcDropState, controller: ArcDropController) {
             }
         }
 
-        if (filtered.isEmpty()) {
+        if (histFilter == 3) {
+            if (state.clipboard.isEmpty()) {
+                item { EmptyCard("No clipboard text yet", "Sent and received text from Desktop appears here with Copy & Delete.") }
+            } else {
+                items(state.clipboard, key = { it.id }) { c ->
+                    val isSent = c.direction == "send"
+                    val accent = if (isSent) sentColor else recvColor
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ArcColors.Surface)
+                            .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(accent.copy(alpha = 0.16f))
+                                    .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(99.dp))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    if (isSent) "SENT" else "RECEIVED",
+                                    color = accent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                            Text(
+                                "${if (isSent) "To" else "From"} ${c.fromName}",
+                                color = ArcColors.TextMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            c.text,
+                            color = ArcColors.TextPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (c.isUrl) {
+                                TextButton(onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(c.text)))
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not open link", Toast.LENGTH_SHORT).show()
+                                    }
+                                }) {
+                                    Icon(ArcIcons.OpenInNew, contentDescription = "Open", tint = accent, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Open", color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            TextButton(onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("ArcDrop", c.text))
+                                Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(ArcIcons.Copy, contentDescription = "Copy", tint = ArcColors.Cyan, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Copy", color = ArcColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            IconButton(onClick = { controller.deleteClipboardItem(c.id) }) {
+                                Icon(ArcIcons.Delete, contentDescription = "Delete", tint = ArcColors.Danger, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (filtered.isEmpty()) {
             item { EmptyCard("No history yet", "Sent and received files appear here.") }
         } else {
             items(filtered, key = { it.id }) { h ->

@@ -328,6 +328,10 @@ function registerIpc() {
     engine.clearClipboard();
     return true;
   });
+  ipcMain.handle('arcdrop:delete-clipboard-item', (_e, id) => {
+    engine.deleteClipboardItem(id);
+    return true;
+  });
   ipcMain.handle('arcdrop:open-folder', (_e, dirPath) => {
     return shell.openPath(dirPath || engine.state.downloadDir);
   });

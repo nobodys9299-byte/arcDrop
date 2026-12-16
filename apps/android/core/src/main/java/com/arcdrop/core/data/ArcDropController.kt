@@ -64,6 +64,11 @@ class ArcDropController(
     private val transferSeqMap = ConcurrentHashMap<String, Long>()
     private val transferSeq = AtomicLong(0L)
     private val cancelledQueuedIds = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var appInForeground: Boolean = true
+    @Volatile
+    private var keepAliveUntilMs: Long = System.currentTimeMillis() + ArcDropTransferService.KEEP_ALIVE_MS
+
     private val queueChannel = Channel<QueuedJob>(Channel.UNLIMITED)
     private val sharedUrisById = ConcurrentHashMap<String, Uri>()
     private val mediaCatalogMap = ConcurrentHashMap<String, Pair<InboxItem, Uri?>>()
@@ -359,10 +364,11 @@ class ArcDropController(
         }
 
         override fun onClipboardReceived(item: ClipboardItem) {
+            val normalized = item.copy(direction = "receive")
             _state.update { s ->
-                val newClip = (listOf(item) + s.clipboard).take(50)
+                val newClip = (listOf(normalized) + s.clipboard).take(80)
                 saveList("clipboard_json", newClip)
-                s.copy(clipboard = newClip, latestToast = ToastEvent(message = "Text received from ${item.fromName}"))
+                s.copy(clipboard = newClip, latestToast = ToastEvent(message = "Text received from ${normalized.fromName}"))
             }
         }
     })
@@ -387,6 +393,43 @@ class ArcDropController(
         loadList<TrustedDevice>("trusted_json").forEach { trustedMap[it.id] = it }
         _state.update { it.copy(trustedDevices = trustedMap.values.toList()) }
         startQueueWorker()
+        startKeepAliveWatcher()
+    }
+
+    fun setAppInForeground(foreground: Boolean) {
+        appInForeground = foreground
+        keepAliveUntilMs = System.currentTimeMillis() + ArcDropTransferService.KEEP_ALIVE_MS
+        syncBackgroundService(force = true)
+    }
+
+    private fun startKeepAliveWatcher() {
+        scope.launch {
+            while (true) {
+                delay(15_000L)
+                syncBackgroundService(force = false)
+            }
+        }
+    }
+
+    private fun syncBackgroundService(force: Boolean) {
+        val list = _state.value.transfers
+        val activeItems = list.filter { it.status == "active" }
+        val queuedCount = list.count { it.status == "queued" }
+        val now = System.currentTimeMillis()
+        if (activeItems.isNotEmpty() || queuedCount > 0 || appInForeground) {
+            keepAliveUntilMs = now + ArcDropTransferService.KEEP_ALIVE_MS
+        }
+        val remainingSec = ((keepAliveUntilMs - now) / 1000L).coerceAtLeast(0L).toInt()
+        val keepAlive = appInForeground || remainingSec > 0
+        ArcDropTransferService.sync(
+            context = appContext,
+            active = activeItems.firstOrNull(),
+            queuedCount = queuedCount,
+            activeCount = activeItems.size,
+            keepAliveActive = keepAlive,
+            remainingBgSec = if (appInForeground) 0 else remainingSec,
+            force = force
+        )
     }
 
     private fun startQueueWorker() {
@@ -1104,6 +1147,14 @@ class ArcDropController(
         _state.update { it.copy(clipboard = emptyList()) }
     }
 
+    fun deleteClipboardItem(id: String) {
+        _state.update { s ->
+            val updated = s.clipboard.filterNot { it.id == id }
+            saveList("clipboard_json", updated)
+            s.copy(clipboard = updated)
+        }
+    }
+
     private fun enqueueIncomingPreview(session: IncomingSession) {
         val now = System.currentTimeMillis()
         for (f in session.files) {
@@ -1266,6 +1317,20 @@ class ArcDropController(
             runCatching {
                 client.sendClipboard(peer, buildSelfInfo(), clean, trustedMap[peer.id]?.token)
             }.onSuccess {
+                val sentItem = ClipboardItem(
+                    id = UUID.randomUUID().toString(),
+                    text = clean.take(16_000),
+                    fromName = peer.name,
+                    fromType = peer.type.wire,
+                    isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(clean),
+                    receivedAt = System.currentTimeMillis(),
+                    direction = "send"
+                )
+                _state.update { s ->
+                    val newClip = (listOf(sentItem) + s.clipboard).take(80)
+                    saveList("clipboard_json", newClip)
+                    s.copy(clipboard = newClip)
+                }
                 toast("Sent text to ${peer.name}")
             }.onFailure {
                 toast(it.message ?: "Failed to send text", isError = true)
@@ -1304,14 +1369,7 @@ class ArcDropController(
             }
         )
         _state.update { it.copy(transfers = list) }
-        val activeItems = list.filter { it.status == "active" }
-        val queuedCount = list.count { it.status == "queued" }
-        ArcDropTransferService.sync(
-            context = appContext,
-            active = activeItems.firstOrNull(),
-            queuedCount = queuedCount,
-            activeCount = activeItems.size
-        )
+        syncBackgroundService(force = false)
     }
 
     private fun toast(message: String, isError: Boolean = false) {

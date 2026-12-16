@@ -91,7 +91,12 @@ test('end-to-end pairing, streaming transfer with SHA-256, collision naming, and
     const clipRes = await sender.sendClipboard(pairedPeer.id, 'https://example.com/arcdrop');
     assert.equal(clipRes.ok, true);
     assert.equal(receiver.state.clipboard[0].isUrl, true);
+    assert.equal(receiver.state.clipboard[0].direction, 'receive');
     assert.equal(receiver.state.clipboard[0].text, 'https://example.com/arcdrop');
+    assert.equal(sender.state.clipboard[0].direction, 'send');
+    assert.equal(sender.state.clipboard[0].text, 'https://example.com/arcdrop');
+    sender.deleteClipboardItem(sender.state.clipboard[0].id);
+    assert.equal(sender.state.clipboard.length, 0);
 
     // Sending a folder recursively expands and transfers all files inside
     const subFolder = path.join(dirA, 'my-folder');

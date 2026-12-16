@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('arcdrop', {
   removeTrusted: (deviceId) => ipcRenderer.invoke('arcdrop:remove-trusted', deviceId),
   clearHistory: () => ipcRenderer.invoke('arcdrop:clear-history'),
   clearClipboard: () => ipcRenderer.invoke('arcdrop:clear-clipboard'),
+  deleteClipboardItem: (id) => ipcRenderer.invoke('arcdrop:delete-clipboard-item', id),
   openFolder: (dirPath) => ipcRenderer.invoke('arcdrop:open-folder', dirPath),
   revealFile: (filePath) => ipcRenderer.invoke('arcdrop:reveal-file', filePath),
   openFile: (filePath) => ipcRenderer.invoke('arcdrop:open-file', filePath),

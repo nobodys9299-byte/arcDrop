@@ -345,6 +345,12 @@ class ArcDropEngine extends EventEmitter {
     this._emitState();
   }
 
+  deleteClipboardItem(id) {
+    this.state.clipboard = this.state.clipboard.filter(c => c.id !== id);
+    this._saveState();
+    this._emitState();
+  }
+
   async start() {
     if (this.started) return;
     await this._startHttpServer();
@@ -910,6 +916,7 @@ class ArcDropEngine extends EventEmitter {
       const from = body.from || {};
       const item = {
         id: crypto.randomUUID(),
+        direction: 'receive',
         text: text.slice(0, 16000),
         fromName: String(from.name || 'Nearby Device').slice(0, 48),
         fromType: ['mobile', 'tv', 'desktop'].includes(from.type) ? from.type : 'mobile',
@@ -917,7 +924,7 @@ class ArcDropEngine extends EventEmitter {
         receivedAt: Date.now()
       };
       this.state.clipboard.unshift(item);
-      this.state.clipboard = this.state.clipboard.slice(0, 50);
+      this.state.clipboard = this.state.clipboard.slice(0, 80);
       this._saveState();
       this.emit('clipboard-received', item);
       this._emitState();
@@ -1363,6 +1370,21 @@ class ArcDropEngine extends EventEmitter {
     }, 8000);
     if (res.status !== 200 || !res.data.ok) {
       throw new Error(res.data?.error || 'Failed to send text');
+    }
+    const cleanText = String(text || '').trim().slice(0, 16000);
+    if (cleanText) {
+      this.state.clipboard.unshift({
+        id: crypto.randomUUID(),
+        direction: 'send',
+        text: cleanText,
+        fromName: peer.name,
+        fromType: peer.type,
+        isUrl: /^https?:\/\/\S+$/i.test(cleanText),
+        receivedAt: Date.now()
+      });
+      this.state.clipboard = this.state.clipboard.slice(0, 80);
+      this._saveState();
+      this._emitState();
     }
     this.emit('toast', { kind: 'success', message: `Sent text to ${peer.name}` });
     return res.data;

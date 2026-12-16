@@ -52,6 +52,7 @@ function createBridge() {
     removeTrusted: (deviceId) => post('remove-trusted', { deviceId }),
     clearHistory: () => post('clear-history'),
     clearClipboard: () => post('clear-clipboard'),
+    deleteClipboardItem: (id) => post('delete-clipboard-item', { id }),
     openFolder: (dirPath) => post('open-folder', { dirPath }),
     revealFile: (filePath) => post('open-folder', { dirPath: filePath }),
     openFile: () => {},
@@ -448,25 +449,38 @@ function render(snapshot) {
   }
 
   $('clipboardList').innerHTML = clipboard.length === 0
-    ? `<div class="empty-state"><h4>No snippets yet</h4><p>Text or links beamed between devices will show up here.</p></div>`
-    : clipboard.map((c) => `
-      <div class="list-row">
+    ? `<div class="empty-state"><h4>No snippets yet</h4><p>Sent and received text or links appear here with different colors.</p></div>`
+    : clipboard.map((c) => {
+      const isSent = c.direction === 'send';
+      const dirBadge = isSent
+        ? `<span class="dir-badge clip-sent">SENT</span>`
+        : `<span class="dir-badge clip-recv">RECV</span>`;
+      const rowCls = isSent ? 'list-row clip-row-sent' : 'list-row clip-row-recv';
+      const metaLabel = isSent ? `To ${escapeHtml(c.fromName || 'Device')}` : `From ${escapeHtml(c.fromName || 'Device')}`;
+      return `
+      <div class="${rowCls}">
+        ${dirBadge}
         <div class="list-main">
-          <div class="list-title">${escapeHtml(c.text)}</div>
-          <div class="list-sub">From ${escapeHtml(c.fromName)} • ${new Date(c.receivedAt).toLocaleTimeString()}</div>
+          <div class="list-title" style="white-space:pre-wrap;word-break:break-word">${escapeHtml(c.text)}</div>
+          <div class="list-sub">${metaLabel} • ${new Date(c.receivedAt).toLocaleTimeString()}</div>
         </div>
         <div class="list-actions">
           ${c.isUrl ? `<button class="btn-secondary" data-open-url="${escapeHtml(c.text)}">Open</button>` : ''}
-          <button class="btn-ghost" data-copy="${escapeHtml(c.text)}">Copy</button>
+          <button class="btn-secondary" data-copy="${escapeHtml(c.text)}">Copy</button>
+          <button class="btn-ghost" style="color:var(--danger)" data-del-clip="${escapeHtml(c.id)}" title="Delete">×</button>
         </div>
       </div>
-    `).join('');
+    `;
+    }).join('');
 
   $('clipboardList').querySelectorAll('[data-copy]').forEach((b) => {
     b.addEventListener('click', () => { api.copyText(b.getAttribute('data-copy')); showToast('Copied to clipboard', 'success'); });
   });
   $('clipboardList').querySelectorAll('[data-open-url]').forEach((b) => {
     b.addEventListener('click', () => api.openUrl(b.getAttribute('data-open-url')));
+  });
+  $('clipboardList').querySelectorAll('[data-del-clip]').forEach((b) => {
+    b.addEventListener('click', () => api.deleteClipboardItem(b.getAttribute('data-del-clip')));
   });
 
   // History with thumbnails, filters, Open & Folder buttons on both Sent & Received
