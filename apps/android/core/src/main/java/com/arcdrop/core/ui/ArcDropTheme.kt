@@ -1,7 +1,7 @@
 package com.arcdrop.core.ui
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -190,7 +190,7 @@ fun ArcDropLogoMark(modifier: Modifier = Modifier, size: Dp = 44.dp) {
             val drawable = context.packageManager.getApplicationIcon(context.packageName)
             val px = 192
             val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
+            val canvas = android.graphics.Canvas(bmp)
             drawable.setBounds(0, 0, px, px)
             drawable.draw(canvas)
             bmp.asImageBitmap()
